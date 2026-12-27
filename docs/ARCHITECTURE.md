@@ -1,564 +1,250 @@
-# Architecture
+# Sentinel architecture
 
-> **Audience:** engineers reviewing or extending the platform.
-> For business context see [BUSINESS.md](BUSINESS.md); for measured results see [BENCHMARKS.md](BENCHMARKS.md).
-> Decision records — *why* a choice was made at the time — live in [DESIGN.md](../DESIGN.md).
+Sentinel runs a Vue application, a Spring Cloud gateway and four Spring Boot services. The default deployment supports authentication, order queries and operator-triggered notifications. A buyer SMS is a useful way to follow the system because it crosses the gateway, three service databases and a Kafka queue.
 
----
+**The key distinction is who accepted the message.** The notification API reports submission to the message service. The SMS channel answers later. In the local stack, a simulator supplies that answer.
 
-## 1. How to Read This Document
+[System map](#1-system-map) · [Notification flow](#2-follow-one-notification) · [Retries](#3-status-and-recovery) · [Service calls](#4-service-discovery-and-http-contracts) · [Data](#5-data-ownership) · [Access](#6-request-routing-and-access-control) · [Operations](#7-deployment-and-observability) · [Verification](#8-verification)
 
-Three documents describe this system, and each fact has exactly one home.
+## 1. System map
 
-| Document | Owns |
-|---|---|
-| **This document** | Services, data ownership, security mechanism, communication contracts, failure behaviour, deployment topology |
-| [BUSINESS.md](BUSINESS.md) | Roles, domain semantics, lifecycle meaning, AI business purpose |
-| [BENCHMARKS.md](BENCHMARKS.md) | **Every performance number.** No other document repeats them |
-| [DESIGN.md](../DESIGN.md) | Decision records and their rationale |
+The [Compose stack](../infra/docker/compose.infra.yml) publishes two entry points. A browser loads Vue from Nginx on port 5175. A client can also call port 8080 directly. Both paths reach the same [gateway routes](../gateway/src/main/resources/application.yml).
 
-**Two rules keep these from drifting:**
-
-1. **A number appears once.** Ports, table counts, volumes, and latencies live in exactly one document; every other reference links to it.
-2. **A capability carries a status label.** Where a feature exists but is not reachable through the platform's interfaces, it is labelled as such rather than presented as shipped.
-
-> **Language note.** `DESIGN.md` and `docs/BENCHMARKS.md` are intentionally retained in Chinese as the authors' original decision records and measurements. This document and the other product-facing docs are in English.
-
----
-
-## 2. Architectural Principles
-
-The system is built to three constraints, each with a mechanically enforceable consequence.
-
-| Principle | Mechanism | How it is verified |
-|---|---|---|
-| **Small code footprint** | Reuse shared modules; never re-implement a concept that already exists as a library module | New services add a startup class, configuration, and domain wiring — not a copy of the authentication layer |
-| **High cohesion** | Identity, authentication headers, role checks, and the current-user value object live in exactly one module (`sentinel-ms-web`) | Every service depends on that module rather than carrying its own copy |
-| **Low coupling** | Cross-service access only via thin REST clients or Kafka events; **each service owns its database exclusively**; no cross-database joins | A service's `pom.xml` never lists another business service as a dependency |
-
-### 2.1 The anti-pattern this prevents
-
-The failure mode of service decomposition is the **god service** — one process that keeps absorbing domains because splitting is inconvenient. The rule here is explicit: **a new business domain becomes a new small service**, following the playbook in §15, rather than a new package inside an existing one.
-
----
-
-## 3. System Context
-
-```
-                    ┌──────────────────────────────┐
-   Browser / API ──▶│  Gateway  :8080              │
-   clients          │  · session validation (Redis)│
-                    │  · identity header injection │
-                    │  · prefix routing            │
-                    └───┬──────┬──────────┬────────┘
-                        │      │          │
-          ┌─────────────┘      │          └──────────────┐
-          ▼                    ▼                         ▼
-   ┌─────────────┐     ┌──────────────┐          ┌──────────────┐
-   │ auth :8081  │     │logistics:8083│          │ agent :8084  │
-   │ sessions,   │     │order/notify  │          │ AI services  │
-   │ credentials │     │orchestration │          │  /api/**     │
-   └──────┬──────┘     └───┬──────┬───┘          └──────────────┘
-          │                │      │
-          │      ┌─────────┘      └─────────┐
-          │      ▼                        ▼
-          │  ┌─────────────┐        ┌──────────────┐
-          │  │ agent :8084 │◀───────│  msg :8082   │
-          │  │ LLM compose │        │message engine│
-          │  └─────────────┘        └──────┬───────┘
-          │                                │
-          │                          ┌─────▼──────┐
-          │                          │   Kafka    │
-          │                          └─────┬──────┘
-          │                                │
-   ┌──────▼────────────────────────────────▼──────────────────┐
-   │  4 × MySQL (one per service) · Redis (sessions, dedup)   │
-   │  SMS stub (channel simulator)                            │
-   └──────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    UI["Vue + Nginx · 5175"] -->|/api/| GW["Gateway · 8080"]
+    Client["API client"] --> GW
+    GW -->|Session lookup| Redis[("Redis")]
+    GW -->|Authentication| Auth["auth-service"]
+    GW -->|Orders and notifications| L["logistics-service"]
+    Auth -->|Sessions and codes| Redis
+    Auth -->|Verification SMS| M["msg-service"]
+    L -->|Request draft| A["agent-service"]
+    L -->|Submit notification| M
+    M -->|Publish| K[("Kafka")]
+    K -->|Consume| H["SMS handler in msg-service"]
+    H -->|Deduplication| Redis
+    H -->|Submit SMS| S["SMS simulator"]
+    H -. Channel result via msg-service .-> L
 ```
 
-Two boundaries are drawn explicitly:
+The diagram follows business requests. All five Java applications register with **Nacos**. Each business service owns a separate MySQL instance. The gateway has no database.
 
-- **The trust boundary** is the gateway. Everything behind it assumes the request has already been authenticated — see §6.4 for what that model does and does not guarantee.
-- **Routing is explicit.** The gateway routes each owned interface prefix to its corresponding microservice; the deployment has no monolith fallback.
+| Process | Container port | Responsibility | Source |
+|---|---:|---|---|
+| `sentinel-gateway` | 8080 | Resolve routes, validate sessions, sign user identity and handle route failures | [Gateway](../gateway/) |
+| `auth-service` | 8081 | Check credentials, issue and revoke sessions, manage verification codes | [AuthService](../services/auth-service/src/main/java/com/aroura/sentinel/web/service/AuthService.java) |
+| `msg-service` | 8082 | Render templates, publish and consume delivery tasks, record SMS results and report receipts | [MsgApplication](../services/msg-service/src/main/java/com/aroura/msg/MsgApplication.java) |
+| `logistics-service` | 8083 | Filter order queries, coordinate notifications, apply receipts and retry failures | [LogisticsApplication](../services/logistics-service/src/main/java/com/aroura/logistics/LogisticsApplication.java) |
+| `agent-service` | 8084 | Generate a notification draft and log the invocation | [AgentApplication](../services/agent-service/src/main/java/com/aroura/agent/AgentApplication.java) |
 
----
+### What runs in this deployment
 
-## 4. Service Catalog
+The [Maven reactor](../pom.xml) builds shared libraries alongside the five applications. Each application's component scan determines which library features run.
 
-| Service | Port | Owns database | Responsibility | Explicitly does **not** own |
-|---|---|---|---|---|
-| **gateway** | 8080 | — | Session validation, identity header injection, prefix routing, CORS | Any business logic |
-| **auth-service** | 8081 | `sentinel_auth` | Login, logout, current identity, credentials, SMS verification codes | Authorisation decisions beyond issuing identity |
-| **msg-service** | 8082 | `sentinel_msg` | Message composition pipeline, deduplication, channel dispatch, delivery records | Deciding *whether* a message should be sent |
-| **logistics-service** | 8083 | `sentinel_logistics` | Orders, tracking, waybills, work orders, notification orchestration, billing data | Generating content or delivering messages |
-| **agent-service** | 8084 | `sentinel_agent` | LLM-backed content generation, exception knowledge base, invocation audit | Deciding when generation is needed |
+- **Logistics** loads the order and notification data access code from [sentinel-logistics](../sentinel-logistics/). It excludes that library's scheduled tasks, including [AnomalyScanTask](../sentinel-logistics/src/main/java/com/aroura/sentinel/logistics/task/AnomalyScanTask.java). The service schedules notification recovery itself. A parcel lingering at a hub does not automatically start the flow below.
+- **Agent** loads the content generator from [sentinel-agent](../sentinel-agent/). Its application excludes diagnosis, work-order triage, support routing, ETA prediction and route advice. The only business controller in this process exposes internal draft generation.
+- **Messaging** uses [sentinel-service-api](../sentinel-service-api/) for request and response types, [sentinel-service-api-impl](../sentinel-service-api-impl/) for submission, [sentinel-support](../sentinel-support/) for storage and messaging adapters, and [sentinel-handler](../sentinel-handler/) for consumption. Its own pipeline excludes the library's agent actions.
+- **Frontend** includes screens for the broader [business workflow](BUSINESS.md). The [API client](../frontend-vue/src/api/index.js) references more operations than the gateway routes. For example, the current gateway has no billing, work-order or direct agent route.
 
-### 4.1 Data ownership at a glance
+## 2. Follow one notification
 
-| Database | Tables | Domain |
-|---|---:|---|
-| `sentinel_auth` | 3 | Users, roles, role-menu grants |
-| `sentinel_msg` | 4 | Message templates, delivery records, channel accounts, opt-outs |
-| `sentinel_logistics` | 19 | Orders, tracking, waybills, work orders, notifications, after-sales, merchants, carriers, channels, rates, bills, warehouses, products, inventory, risk rules, audit |
-| `sentinel_agent` | 2 | Invocation log, exception knowledge base |
-
-> Table counts are stated here and nowhere else. See §5 for why the split matters more than the counts.
-
----
-
-## 5. Data Ownership and the No-Cross-Database-Join Rule
-
-### 5.1 The rule
-
-**A service reads only its own database. Cross-domain reads are resolved by one of three sanctioned strategies — never by joining across databases.**
-
-The rule exists because a cross-database join silently couples two services' schemas: it makes independent schema evolution impossible, prevents either database from being moved or rescaled alone, and turns a private implementation detail into a public contract.
-
-### 5.2 The three sanctioned strategies
-
-| Strategy | When to use it | Cost | Example in this system |
-|---|---|---|---|
-| **Denormalised column** | Read-heavy, low change frequency, weak consistency acceptable | Requires a write path to keep it current | A merchant's owning username is stored alongside the merchant record so order queries never reach the identity database |
-| **Synchronous REST** | The answer is needed to complete the current request, and the caller can degrade | Latency and availability coupling; needs a timeout and fallback | Order orchestration calls content generation; a failure degrades to default copy rather than failing the request |
-| **Asynchronous event** | The work can complete later; eventual consistency acceptable | Requires idempotency and a delivery guarantee | Notification dispatch is decoupled through the message pipeline |
-
-### 5.3 Choosing between them
-
-```
-Need the value to finish the current request?
-├─ No  ──────────────────────────────▶ Event
-└─ Yes
-   ├─ Does it change often, and must it be exact? ─▶ REST (with timeout + degradation)
-   └─ Read-mostly and stable? ────────────────────▶ Denormalised column
-```
-
-A cross-database join satisfies none of these and is never the answer.
-
----
-
-## 6. Security and Request Path
-
-### 6.1 Authentication flow
-
-```
-Client                Gateway                     Redis              Service
-  │                      │                          │                   │
-  │ POST /api/auth/login │                          │                   │
-  ├─────────────────────▶│──────────────────────────────────────────────▶│
-  │                      │                          │        credential │
-  │                      │                          │◀───────verified───│
-  │                      │◀────────────── token ─────────────────────────│
-  │◀───── token ─────────│                          │                   │
-  │                      │                          │                   │
-  │ GET /api/... (Bearer)│                          │                   │
-  ├─────────────────────▶│  lookup token            │                   │
-  │                      ├─────────────────────────▶│                   │
-  │                      │◀──── username:role ──────┤                   │
-  │                      │  inject identity headers │                   │
-  │                      ├──────────────────────────────────────────────▶│
-```
-
-Sessions are server-side: the token is an opaque identifier, and the authoritative session state lives in Redis. Logout removes the session; there is no client-side token to revoke.
-
-### 6.2 Identity propagation
-
-The gateway injects two headers on the downstream request:
-
-| Header | Content |
-|---|---|
-| `X-User-Name` | Authenticated username |
-| `X-User-Role` | Role code |
-
-The gateway **overwrites** these headers rather than appending, so a client cannot smuggle a forged identity through the gateway on an authenticated request.
-
-Downstream services reconstruct the current user from these headers and expose it to application code through a single shared filter and interceptor pair. Role requirements are declared at the endpoint with an annotation, and evaluation is **default-deny**: an endpoint that requires a role and receives no identity is rejected.
-
-### 6.3 Endpoint roles
-
-| Endpoint group | Required role |
-|---|---|
-| `/api/auth/login`, `/api/auth/sms/**` | Anonymous (by design — these establish identity) |
-| `/api/auth/me`, `/api/auth/logout` | Any authenticated user |
-| `/api/logistics/orders/**` | Any authenticated role; results filtered by role (see §6.4) |
-| `/api/logistics/notify/**` | ADMIN, OPERATOR |
-| Internal service endpoints | Not exposed through the gateway |
-
-### 6.4 Row-level isolation
-
-Merchant scoping is enforced **in the query**, not in the presentation layer:
-
-```
-merchant role → restrict orders to those belonging to the requesting merchant
-other roles   → unrestricted
-```
-
-The membership test resolves through a denormalised owning-username column, per §5.2 — deliberately *not* a join into the identity database.
-
-### 6.5 Trust model — scope and explicit non-guarantees
-
-**This is the honest statement of what the model protects.**
-
-The design assumes a **network trust boundary**: gateway and service ports are reachable only by the gateway and by other trusted callers. Within that boundary, downstream services trust the identity headers they receive.
-
-Therefore this model **does not** provide:
-
-- **Zero-trust service-to-service authentication.** A caller able to reach a business service directly, and able to set headers, is trusted. Protecting against that requires mutual transport authentication or signed identity tokens, neither of which is implemented.
-- **Protection against a compromised host** inside the network perimeter.
-- **Transport encryption.** Services communicate over plain HTTP; TLS termination is expected at the deployment edge.
-- **Fine-grained authorisation beyond role and merchant scope.** There are no per-resource permissions or delegation.
-
-**Deployment implication:** the correct mitigation today is to expose **only the gateway** and keep service ports on an internal network. Deployments that publish business-service ports to untrusted networks do not have the isolation this design assumes.
-
----
-
-## 7. Inter-Service Communication
-
-### 7.1 Synchronous contracts
-
-| Caller | Callee | Purpose | Timeout | Behaviour on failure |
-|---|---|---|---|---|
-| logistics | agent | Compose notification content | connect 3 s / read 8 s | Fall back to default copy; record the degradation |
-| logistics | msg | Enqueue a message for delivery | connect 3 s / read 8 s | Mark the notification as failed |
-| any | auth | Session lookup (via gateway) | Redis, short | Reject the request as unauthenticated |
-
-Clients are thin, configured by URL, and **never carry a dependency on the callee's domain library**. Timeouts are mandatory; a cross-service call without one turns a downstream slowdown into a thread-pool exhaustion event.
-
-### 7.2 Asynchronous: the message pipeline
-
-| Aspect | Detail |
-|---|---|
-| Broker | Kafka |
-| Listener addresses | Internal (container network) and external (host) |
-| Producers | msg-service |
-| Consumers | msg-service — production and consumption run in the same process |
-| Payload | Message identifier, template, parameters, recipients |
-| Idempotency | Enforced by the deduplication stage (§9.3) |
-
-Message dispatch is **asynchronous by design**: the HTTP call acknowledges that the request was accepted, and actual channel delivery happens on the consumer side. This decouples the caller's latency from the provider's.
-
----
-
-## 8. The Notification Closed Loop
-
-The platform's central flow spans three databases.
+An administrator or operator calls `POST /api/logistics/notify/send`. The [README example](../README.md#try-the-api) uses order `OMT-SEED-0008`, node `IN_TRANSIT`, role `buyer` and channel `sms`. The sequence shows a successful submission with the receipt arriving after the HTTP response. The consumer runs independently and can finish earlier.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant L as logistics
-    participant A as agent
-    participant M as msg
+    participant G as Gateway
+    participant L as Logistics
+    participant A as Agent
+    participant M as Messaging
     participant K as Kafka
+    participant S as SMS stub
 
-    C->>L: POST /notify/send (order, stage, role, channel)
-    L->>L: dedup check (order + stage + role, window)
+    C->>G: POST /api/logistics/notify/send
+    G->>L: Forward signed user identity
+    L->>L: Check role, recent notifications and order
     L->>A: POST /internal/agent/generate
-    A->>A: template lookup, else LLM compose
-    A-->>L: content (+ audit row)
-    L->>L: insert notification_record (PENDING)
-    L->>M: POST /send
-    M->>K: enqueue
-    M-->>L: accepted
-    L->>L: update notification_record (SENT)
-    K->>M: consume
-    M->>M: pipeline: discard → shield → dedup → sensitive-word → dispatch
-    M->>M: insert delivery record
+    A->>A: Prepare draft and log invocation
+    A-->>L: Draft text
+    L->>L: Insert PENDING with draft and dispatch ID
+    L->>M: POST /send with template ID, receiver, orderNo and bizId
+    M->>K: Submit task to sentinelBusiness
+    M-->>L: SendResponse with code 0
+    L->>L: Mark SENT
+    L-->>G: Return notification record
+    G-->>C: Return current status
+    K-->>M: Consume task
+    M->>S: Submit rendered SMS
+    S-->>M: Report channel acceptance
+    M->>M: Save sms_record and publish local event
+    M->>L: POST /internal/notify/receipt
+    L->>L: Change SENT to DISPATCHED
 ```
 
-**Correlation.** A single identifier — composed from order number, stage, language, and recipient role — is written to every row the flow produces, so the agent invocation, the notification record, and the delivery record can be joined *by value* across three databases without any cross-database query.
+### 2.1 Select the recipient and prepare the draft
 
-**Why the notification is marked SENT when the message service accepts it,** rather than when delivery completes: the two are different facts. Acceptance is synchronous and knowable; delivery outcome is asynchronous. Conflating them would make the notification record claim something the platform cannot yet verify — see §11 for how delivery failure surfaces today.
+[NotifyController](../services/logistics-service/src/main/java/com/aroura/logistics/web/NotifyController.java) validates the parameters. [LogisticsNotifyService](../services/logistics-service/src/main/java/com/aroura/logistics/service/LogisticsNotifyService.java) checks for a recent notification before calling the agent. A match returns `duplicate: true` and skips the remaining work.
 
----
+The endpoint supports buyer SMS. Logistics reads the buyer's language from the order and accepts a trimmed `buyer_phone` of 6–15 digits. Missing or invalid phone numbers result in `SKIPPED`.
 
-## 9. Message Delivery Engine
-
-### 9.1 Pipeline
-
-Delivery is a chain of stages. Each may act on, transform, or terminate the message.
-
-```
-Discard ──▶ Shield ──▶ Dedup ──▶ Sensitive word ──▶ Dispatch
-   │          │          │            │                │
-   │          │          │            │                └─▶ channel provider
-   │          │          │            └─▶ mask / block
-   │          │          └─▶ drop duplicates within window
-   │          └─▶ suppress per time-of-day policy
-   └─▶ drop blacklisted recipients
-```
-
-A stage terminates the chain by setting a break flag on the pipeline context; the controller stops iterating. **This makes each stage's termination condition load-bearing** — a stage that breaks when it should not silently drops messages with no send attempt.
-
-### 9.2 Time-of-day policy
-
-Templates carry a suppression policy: never suppress, suppress during quiet hours, or defer to the next morning. Suppression applies only during configured quiet hours.
-
-> **Implementation note.** The policy value is an enumerated setting. A row carrying a value outside the enumeration is neither "never suppress" nor a recognised suppression mode — historically this caused messages to be dropped during quiet hours with no log entry. The data has been corrected and the stage now breaks only when it has actually suppressed a message; the default was also corrected so newly created templates inherit a valid value.
-
-### 9.3 Deduplication
-
-Duplicate suppression uses a sorted set with an atomic script, so the check-and-record is a single operation:
-
-| Situation | Outcome |
-|---|---|
-| First write in a window | Admitted |
-| Second write in the same window | Suppressed |
-| New key, first write | Admitted |
-| After window expiry | Admitted |
-
-> **Fail-open is deliberate.** If the deduplication store is unavailable, the engine **admits** the message rather than dropping it. For a notification platform, a duplicate message is a smaller failure than a missing one.
-
-### 9.4 Templates and channels
-
-| Concept | Purpose |
-|---|---|
-| Template | Pre-approved content per stage and language, with placeholders |
-| Channel account | The provider credential and endpoint for a delivery channel |
-| Delivery record | Per-recipient outcome, provider response, and billing count |
-
----
-
-## 10. AI Agent Layer
-
-### 10.1 Framework and model
-
-| Aspect | Detail |
-|---|---|
-| Framework | LangChain4j |
-| Provider | DashScope (Qwen) |
-| Credential | Injected via environment; **never committed** |
-| Available capabilities | Six, described below |
-
-### 10.2 Capability status
-
-| Capability | Purpose | Status | Reachable via HTTP | Degradation tested |
-|---|---|---|:---:|:---:|
-| **Notification copywriting** | Compose message content | **Shipped** | ✅ | ✅ |
-| Exception diagnosis | Explain a stall and recommend action | Implemented, not yet exposed | — | ✅ |
-| Work-order triage | Classify and prioritise | Implemented, not yet exposed | — | ✅ |
-| Support intent routing | Decide auto-reply vs. human | Implemented, not yet exposed | — | ✅ |
-| Channel recommendation | Rank routes by cost and speed | Implemented, not yet exposed | — | ✅ |
-| Delivery-time estimation | Estimate remaining days | Implemented, not yet exposed | — | ✅ |
-
-> **Status vocabulary is shared across all four documents** — defined in [README §Project Status](../README.md). Here, *Implemented, not yet exposed* means the capability is present in the codebase and unit-tested for degradation, but has no service endpoint. It is a real asset of the codebase and a non-shipped interface; both facts are stated so neither is overstated.
-
-### 10.3 Retrieval grounding
-
-Diagnosis draws on a curated knowledge base of exception conditions: carrier status code → exception type, description, typical resolution duration, and recommended handling. Grounding recommendations in a curated corpus — rather than relying on model recall — keeps advice consistent between operators and traceable to a documented rule.
-
-### 10.4 Graceful degradation
-
-```mermaid
-flowchart TD
-    A[Generation requested] --> B{Credential present?}
-    B -->|No| F[Fall back to default copy]
-    B -->|Yes| C[Invoke model]
-    C --> D{Success?}
-    D -->|Yes| E[Return generated content]
-    D -->|No| F
-    F --> G[Record invocation as degraded]
-    G --> H[Notification proceeds normally]
-    E --> H
-```
-
-**Degradation is a first-class path, not an error handler.** The caller receives usable content in every branch, and the fallback is recorded so degradation rate is measurable. A notification platform that stops notifying when a third-party model is unreachable has failed at its primary job.
-
-### 10.5 Invocation audit
-
-Each invocation records: capability name, structured input, structured output, tools invoked, token consumption, latency, outcome (`success` / `degraded` / `failed` / `timeout`), and the correlation identifier. This makes cost attributable and generated copy reviewable.
-
----
-
-## 11. Reliability and Failure Modes
-
-| Failing component | Detection | System behaviour | User-visible effect | Recovery |
-|---|---|---|---|---|
-| **AI provider credential absent** | At invocation | Fall back to default copy, record `degraded` | Notifications delivered with generic copy | Automatic once credential configured |
-| **AI provider slow or unreachable** | Read timeout on the caller | Caller falls back; the in-flight invocation is abandoned | Notification delayed by the timeout, then delivered | Automatic |
-| **Message service unreachable** | REST failure | Notification record marked failed | Notifications for that window are lost to the caller | Not automatic — see §11.1 |
-| **Deduplication store unavailable** | Script failure | Fail-open: messages are admitted | Possible duplicate messages | Automatic |
-| **Kafka unavailable** | Producer/consumer errors | Message dispatch cannot proceed | Notifications recorded as accepted but not delivered | Automatic on broker recovery for queued messages |
-| **A service's database unavailable** | Connection errors | That service fails; others unaffected (independent databases) | Feature-specific errors | Automatic |
-| **Ordering**: service starts before dependencies | Health checks in the compose topology | Startup ordering enforced by declared dependencies | None | Automatic |
-
-### 11.1 Known gap: no compensation for failed dispatch
-
-If the message service is unreachable when a notification is dispatched, the notification is marked failed and **there is no automatic retry or compensating job**. The platform does not currently sweep failed notifications and re-dispatch them.
-
-This is the most significant operational limitation in the closed loop. The correct remedy is a scheduled reconciliation that re-attempts failed notifications within the deduplication window; it is not implemented. See §17.
-
----
-
-## 12. Observability
-
-### 12.1 What exists
-
-| Capability | Detail |
-|---|---|
-| Structured logging | Per-service logs with a consistent line format |
-| Correlation | The composite identifier in §8 threads one logical operation across three databases |
-| AI invocation audit | Every model call persisted with input, output, latency, tokens, and outcome |
-| Health checks | Container-level liveness for stateful dependencies; startup ordering depends on them |
-| End-to-end verification | A smoke script asserts the full loop and its database rows |
-
-### 12.2 What does not exist
-
-Stated plainly, because a reviewer should not have to discover these:
-
-- **No distributed tracing.** No trace or span propagation between services. Correlation is by application-level identifier, not by tracing instrumentation.
-- **No metrics export.** No Prometheus endpoint, no dashboards, no alerting. Failure detection is currently log-based and manual.
-- **No centralised log aggregation.** Logs are per-container.
-- **No alerting on degradation or failure.** Degradation is recorded but nothing notifies an operator that it happened.
-
-These are the natural next investments; see §17.
-
----
-
-## 13. Deployment Topology
-
-### 13.1 Container stack
-
-The stack runs as a single Compose project comprising the gateway, four business services, a frontend, four dedicated MySQL instances, Redis, Kafka with its coordination service, and an SMS channel simulator.
-
-> The exact container count is intentionally not restated here; it is derivable from `infra/docker/compose.infra.yml`, which is the single source of truth.
-
-### 13.2 Port map
-
-| Component | Host port | Purpose |
-|---|---:|---|
-| Gateway | 8080 | **The only application entry point** |
-| auth-service | 8081 | Debug / direct access within a trusted network |
-| msg-service | 8082 | Debug / direct access within a trusted network |
-| logistics-service | 8083 | Debug / direct access within a trusted network |
-| agent-service | 8084 | Debug / direct access within a trusted network |
-| Frontend (demo surface) | 5175 | Minimal slice-only UI |
-| Frontend demo console | 5175 | Vue console for login, order queries, and closed-loop smoke flows |
-| MySQL × 4 | 33061–33064 | Per-service databases, exposed for inspection |
-| Redis | 6381 | Sessions, deduplication |
-| Kafka | 29092 | External listener |
-| Coordination service | 2181 | Kafka dependency |
-| SMS simulator | 18999 | Stands in for a channel provider |
-
-> **Security implication.** Per §6.5, business-service and database ports are published for local development and inspection. In any deployment reachable by untrusted clients, **only 8080 should be exposed**.
-
-### 13.3 Data lifecycle
-
-Each database is backed by its own named volume. Tearing the stack down preserves volumes; removing them is an explicit, separate action. Initialisation scripts run **only when the volume is first created** — a schema change to an init script does not migrate an existing volume, and must be applied to the running database separately.
-
-### 13.4 Configuration
-
-Services read configuration from environment variables with working local defaults, so the same artifact runs both inside containers and as a host process.
-
-| Variable class | Examples | Purpose |
+| Condition | Draft saved by logistics | Agent audit |
 |---|---|---|
-| Datasource | URL, username, password | Per-service database |
-| Redis | host, port, password | Shared session and deduplication store |
-| Kafka | bootstrap servers | Broker address, differs inside vs. outside the container network |
-| Service URLs | agent URL, msg URL | Cross-service direct calls |
-| Provider credential | LLM API key | AI capability; absent means deliberate degradation |
-| Business tuning | Deduplication window, dispatch enabled, template selection | Operational behaviour without a rebuild |
+| Model returns usable text | Generated text | `success` |
+| No model key or model call throws | Agent's default text | `degraded` |
+| Agent request fails or returns blank text | Logistics' own order-and-node message | An agent log row is not guaranteed |
 
-> **Operations note.** Several behavioural settings (deduplication rules, flow-control thresholds) are packaged into the service artifact rather than resolved from external configuration. Changing them currently requires a rebuild. Externalising this configuration is a prerequisite for the service-registry work in §16.
+[ContentGenAgent](../sentinel-agent/src/main/java/com/aroura/sentinel/agent/agent/ContentGenAgent.java) first calls [TemplateTool](../sentinel-agent/src/main/java/com/aroura/sentinel/agent/tool/TemplateTool.java). That adapter currently returns `null` because message templates belong to the message service. [AgentLlmConfig](../services/agent-service/src/main/java/com/aroura/agent/config/AgentLlmConfig.java) selects a LangChain4j DashScope client using `qwen-plus` when a key is present. Without a key, it supplies a local implementation that triggers the fallback.
 
-### 13.5 Continuous integration
+**The buyer SMS has a separate source of text.** Logistics stores the draft in `notification_record.content`. Its message request supplies template ID `3` by default, with `orderNo` as the only template variable. The message service renders the SMS from its own `message_template` row. Reviewing the saved draft alone cannot establish what the provider received.
 
-| Stage | Action | Failure means |
+### 2.2 Submit, consume and report
+
+Logistics owns the [NotificationSender](../services/logistics-service/src/main/java/com/aroura/logistics/service/NotificationSender.java) interface and all retry decisions. [MsgNotificationSender](../services/logistics-service/src/main/java/com/aroura/logistics/client/MsgNotificationSender.java) maps one attempt to the [austin](https://github.com/ZhongFuCheng3y/austin)-derived engine's `SendRequest` and interprets response code `0` as submission acceptance. The adapter passes the attempt identifier as `bizId`. The public send response retains the original `traceId`.
+
+1. The [submission pipeline](../sentinel-service-api-impl/src/main/java/com/aroura/sentinel/service/api/impl/config/PipelineConfig.java) checks the request, assembles tasks, validates the result and submits to Kafka. [KafkaSendMqServiceImpl](../sentinel-support/src/main/java/com/aroura/sentinel/support/mq/kafka/KafkaSendMqServiceImpl.java) calls `KafkaTemplate.send` without waiting for its future. A successful HTTP submission can precede broker acknowledgement.
+2. The same service consumes `sentinelBusiness`. [MsPipelineConfig](../services/msg-service/src/main/java/com/aroura/msg/config/MsPipelineConfig.java) orders the stages as discard, quiet-hours policy, deduplication, sensitive-word processing and dispatch. A task filtered out before dispatch may produce no SMS receipt.
+3. [SmsHandler](../sentinel-handler/src/main/java/com/aroura/sentinel/handler/handler/impl/SmsHandler.java) saves nonempty provider results to `sms_record`. For a task with a business ID, it publishes a Spring event indicating whether any result has success status `10`. The [demo channel account](../services/msg-service/src/main/resources/db/migration/V2__sms_stub_account.sql) points to `sms-stub:18999`.
+4. [ReceiptEventListener](../services/msg-service/src/main/java/com/aroura/msg/receipt/ReceiptEventListener.java) reports the result asynchronously over HTTP. This is an in-process event followed by a Feign call. A failed callback is logged and has no durable retry queue.
+
+## 3. Status and recovery
+
+The logistics database holds the notification state. Each transition describes evidence from a particular part of the system.
+
+| Status | What happened | What happens next |
 |---|---|---|
-| Build | Compile and package all modules | Code does not compile |
-| Image | Build service images | Dockerfile or artifact path broken |
-| Stack | Start the full stack | Dependency, port, or configuration problem |
-| Verify | Run the closed-loop smoke test | The end-to-end contract is broken |
-| Teardown | Stop the stack | — |
+| `PENDING` | Logistics created a notification or claimed a retry | Submit immediately. Recovery picks up stale rows and expired leases. |
+| `SENT` | The message service returned code `0` | A positive receipt can advance the row. Missing receipts can leave it here indefinitely. |
+| `DISPATCHED` | The SMS channel accepted the request | The demo stops here. There is no carrier confirmation of handset delivery. |
+| `FAILED` | Submission failed, the channel rejected the request, or recovery found stale work | The scheduler retries eligible rows. A null `next_retry_at` excludes the row. |
+| `SKIPPED` | Dispatch was disabled, the template ID was invalid, or no recipient was available | Automatic retries stop. |
 
-The pipeline's value is the fourth stage: it asserts the **end-to-end business contract**, not just that the code compiles.
+### 3.1 Retry policy
 
----
+[NotificationRetryTask](../services/logistics-service/src/main/java/com/aroura/logistics/task/NotificationRetryTask.java) runs after a 30-second initial delay and waits 60 seconds between completed scans by default. The [logistics configuration](../services/logistics-service/src/main/resources/application.yml) and [retry migration](../services/logistics-service/src/main/resources/db/migration/V4__notification_retry.sql) define the policy and its persisted fields.
 
-## 14. Frontend and the Gateway
+- The task recovers initial `PENDING` rows after ten minutes. For retries, it checks lease expiry independently of the original creation time. Recovery sets `FAILED` and makes the row immediately eligible without increasing `retry_count`.
+- Each pass can reclaim up to 50 stale rows and select up to 50 due failures. One conditional update checks the failure count and due time, sets `PENDING`, replaces `dispatch_id` and records a 60-second lease in `next_retry_at`. Only the worker that changed the row proceeds.
+- A retry reuses the record, resolves the current buyer contact and submits again. It skips draft generation. Failures increment `retry_count` and set `last_error`. The default delays are 30, 60, 120 and 240 seconds. These are minimum waits because retries run on the next eligible scan.
+- The fifth counted failure clears `next_retry_at`. The row remains `FAILED` for investigation. The scheduler does not revisit `SENT` rows.
 
-The gateway is the only public application entry point:
+### 3.2 Duplicate and ordering limits
 
-```mermaid
-flowchart LR
-    R[Request /api/**] --> P{Specific prefix?}
-    P -->|/api/auth/**| A[auth-service]
-    P -->|/api/logistics/orders/**<br/>/api/logistics/notify/**| L[logistics-service]
-```
+[NotificationDao](../sentinel-logistics/src/main/java/com/aroura/sentinel/logistics/dao/NotificationDao.java) checks the order number, node and role over a default 24-hour window. It counts `PENDING`, `SENT` and `DISPATCHED`. Concurrent requests can both pass the check before either inserts a row. Message-side Redis deduplication operates independently.
 
-- **Owned prefixes** route directly to the corresponding microservice.
-- **Authentication is centralized** through the gateway and the shared Redis session store.
-- Adding a domain means adding its service route explicitly; there is no fallback to an undeclared backend.
+The [V5 migration](../services/logistics-service/src/main/resources/db/migration/V5__notification_dispatch_id.sql) adds a nullable, unique `dispatch_id`. New attempts append a UUID to the business trace. Legacy callbacks match by `trace_id` only when a single non-deleted row with a null `dispatch_id` matches. Ambiguous and unmatched callbacks leave the data unchanged. During rollout, drain older logistics instances before sending new attempts because older readers only recognize the original trace.
 
----
+Each write checks the row ID, current dispatch ID and source status in SQL. A receipt can move `PENDING` or `SENT` to `DISPATCHED` or `FAILED`. An HTTP acceptance can only advance `PENDING` to `SENT`. An early receipt therefore survives a later HTTP response. Duplicate rejections cannot increment the same failure twice. Once an attempt has failed, later receipts for it are ignored, even if the provider eventually accepted the SMS.
 
-## 15. Extension Playbook
+## 4. Service discovery and HTTP contracts
 
-To bring a new domain or a new service online:
+The gateway resolves `lb://auth-service` and `lb://logistics-service` through Nacos and Spring Cloud LoadBalancer. The Feign clients below use discovery when their URL properties are empty. The [Nacos guide](../infra/nacos/README.md) describes registration and configuration overrides.
 
-1. **Create the service shell.** Reference the relevant domain library module; add only the dependencies actually needed (web, JDBC, the shared web layer, a driver).
-2. **Place the startup class in its own package** and declare component, entity, and repository scan targets explicitly. Exclude the shared modules' unrelated wiring using regex-based exclusions — never class references, which trigger eager loading.
-3. **Cross-process capability = a thin client.** A component with a configured URL and an explicit degradation path. Never a dependency on the callee's library.
-4. **Own configuration.** Sensible local defaults, overridable by environment for containerised runs.
-5. **Append an assertion to the smoke script** covering the new path, so the CI pipeline protects it.
-
-> This playbook is restated from `DESIGN.md §3`; that document remains the authority on the rationale.
-
----
-
-## 16. Technology Constraints and Upgrade Path
-
-| Component | Pinned at | Why pinned | To upgrade |
+| Caller → service | HTTP contract | Connect / read | Failure handling |
 |---|---|---|---|
-| Spring Boot | 2.7.x | `javax.*` namespace | Migrate to the `jakarta.*` namespace and Spring Boot 3.x; touches every service and the shared modules |
-| Spring Cloud | 2021.0.x | Compatible release train for the above | Move with Spring Boot; gateway configuration format changes |
-| Build/runtime JDK | 17 baseline, runs on 21 | Baseline chosen for library compatibility | Raising the baseline is low risk; the `javax` constraint is the real blocker |
-| MySQL | 8.0 | Was 5.7 — the baseline of the original schema export. Moved to 8.0 because 5.7 reached upstream end of life in October 2023, and because Flyway Community Edition refuses to run against it (5.7 requires the paid Teams edition) | Schema is largely portable; all migrations were re-verified end to end on 8.0 |
-| Kafka | 2.6 | Baseline of the original pipeline | Client and broker are broadly compatible across minor versions |
+| Auth → messaging | [POST /send](../services/auth-service/src/main/java/com/aroura/sentinel/web/client/AuthMsgClient.java) with verification template `1011` | 3 s / 5 s | Circuit breaker. On submission failure, auth clears the code and throttle keys and reports failure. |
+| Logistics → agent | [POST /internal/agent/generate](../services/logistics-service/src/main/java/com/aroura/logistics/client/AgentClient.java) | 3 s / 8 s | Logistics supplies default text. |
+| Logistics → messaging | [POST /send](../services/logistics-service/src/main/java/com/aroura/logistics/client/MsgClient.java) with `SendRequest` | 3 s / 8 s | An exception or a response code other than `0` schedules recovery. |
+| Messaging → logistics | [POST /internal/notify/receipt](../services/msg-service/src/main/java/com/aroura/msg/receipt/LogisticsReceiptClient.java) with `bizId`, `accepted` and `detail` | 3 s / 5 s | Circuit breaker. The listener logs failures and returns. |
 
-> This is a **reference implementation**, not a declaration of production readiness. The baseline predates the `jakarta` namespace and several components are past upstream support. The upgrade path above is the honest statement of what adopting it in production would require.
+[Gateway circuit breakers](../gateway/src/main/java/com/aroura/gateway/config/GatewayCircuitBreakerConfig.java) protect the two routes separately. The configured time limit is 20 seconds. When a circuit routes to the [fallback controller](../gateway/src/main/java/com/aroura/gateway/web/FallbackController.java), it returns HTTP 200 with business status `B0001`. Check the response body before treating an HTTP 200 as success.
 
-### 16.1 Externalised configuration
+[Auth](../services/auth-service/src/main/resources/application.yml) and [messaging](../services/msg-service/src/main/resources/application.yml) enable Feign circuit breakers. Logistics leaves them off for its two clients. This keeps a fast rejection from an open circuit from consuming a dispatch attempt without contacting messaging.
 
-Related to the table above: business tuning values currently packaged into artifacts must move to external configuration before a service registry or dynamic configuration source can be introduced — otherwise configuration changes still require redeployment.
+The four business services import `optional:nacos:<service-name>.yml` and `optional:nacos:sentinel-common.yml`. The gateway uses discovery without those imports. Compose waits for a healthy Nacos instance even when no overrides have been published. Logistics uses `@RefreshScope` for notification and retry settings. The scheduled scan interval and initial delay are registered at startup.
 
----
+## 5. Data ownership
 
-## 17. Known Limitations and Non-Goals
+Compose creates a MySQL 8 instance and a persistent volume for each service. The [MySQL initialization scripts](../infra/mysql/) create application accounts on first initialization. Each service runs Flyway migrations against its own schema on startup. Schema changes belong in that service's migration directory.
 
-Stated explicitly so the platform's maturity is not misjudged.
-
-**Limitations**
-
-| # | Limitation | Reference |
+| Database and migrations | Main records | How another service uses the data |
 |---|---|---|
-| 1 | Failed notification dispatch has no automatic retry or compensation | §11.1 |
-| 2 | No distributed tracing, metrics, alerting, or log aggregation | §12.2 |
-| 3 | Identity trust assumes a network boundary; no service-to-service authentication | §6.5 |
-| 4 | Several AI capabilities are library-only, not reachable through endpoints | §10.2 |
-| 5 | Business tuning values require a rebuild to change | §13.4 |
-| 6 | Delivery outcome is not fed back to the notification record | §8 |
+| [sentinel_auth](../services/auth-service/src/main/resources/db/migration/) | `sentinel_user`, `role`, `role_menu` | The gateway reads a Redis session containing the username and role. |
+| [sentinel_logistics](../services/logistics-service/src/main/resources/db/migration/) | `logistics_order`, `merchant`, `notification_record`, tracking and fulfillment tables | Messaging reports the channel outcome to logistics by HTTP. |
+| [sentinel_agent](../services/agent-service/src/main/resources/db/migration/) | `agent_call_log`, `anomaly_knowledge` | Logistics receives the draft in the agent response. |
+| [sentinel_msg](../services/msg-service/src/main/resources/db/migration/) | `message_template`, `channel_account`, `sms_record`, `unsubscribe` | Callers submit template IDs and variables through the send API. |
 
-**Non-goals**
+The notification path has no transaction spanning MySQL, Kafka and HTTP. Each service writes its own records. The [merchant migration](../services/logistics-service/src/main/resources/db/migration/V2__owner_username.sql) backfills `merchant.owner_username` locally, so order reads need no join to `sentinel_auth`. That migration is a snapshot and supplies no ongoing synchronization of username changes.
 
-- **Multi-region or multi-tenant deployment.** The data model is single-tenant.
-- **Event sourcing.** State is materialised, not event-derived.
-- **Real-time streaming analytics.** Reporting is periodic and query-based.
-- **Autonomous financial decisions.** Liability and compensation remain human decisions by design — see [BUSINESS.md §8.3](BUSINESS.md).
+## 6. Request routing and access control
 
----
+### 6.1 Gateway routes
 
-## 18. Decision Index
+[Nginx](../frontend-vue/nginx.conf) serves the Vue build and proxies `/api/` over pooled HTTP/1.1 connections. Gateway path predicates select the service. The controllers below determine which operations exist under those paths.
 
-| Decision | Authority |
+| Method and path | Access through the gateway | Controller |
+|---|---|---|
+| `POST /api/auth/login` | Public | [AuthController](../services/auth-service/src/main/java/com/aroura/sentinel/web/controller/auth/AuthController.java) |
+| `POST /api/auth/sms/send`, `POST /api/auth/sms/login`, `POST /api/auth/sms/register`, `POST /api/auth/sms/reset` | Public verification workflows | AuthController |
+| `GET /api/auth/me`, `POST /api/auth/logout` | Bearer session | AuthController |
+| `GET /api/logistics/orders` | `ADMIN`, `OPERATOR`, `CUSTOMER_SERVICE`, `MERCHANT`, `FINANCE` | [OrderController](../services/logistics-service/src/main/java/com/aroura/logistics/web/OrderController.java) |
+| `POST /api/logistics/notify/send` | `ADMIN`, `OPERATOR` | [NotifyController](../services/logistics-service/src/main/java/com/aroura/logistics/web/NotifyController.java) |
+
+### 6.2 Sessions
+
+Auth stores an opaque token in Redis under `sentinel:token:<token>` with a `username:role` value. The default lifetime is two hours, or seven days with “remember me”. Logout deletes the session. [AuthGlobalFilter](../gateway/src/main/java/com/aroura/gateway/filter/AuthGlobalFilter.java) looks up the bearer token for protected routes. Missing or expired sessions produce HTTP 401.
+
+### 6.3 User identity
+
+The gateway strips identity headers on public requests. On authenticated requests it writes the URL-encoded username and role to `X-User-Name` and `X-User-Role` and attaches `X-Auth-Timestamp` and `X-Auth-Signature`. The gateway implements signing in its reactive stack. The servlet services use the matching [InternalAuth](../sentinel-ms-web/src/main/java/com/aroura/sentinel/ms/web/InternalAuth.java) implementation.
+
+[CurrentUserFilter](../sentinel-ms-web/src/main/java/com/aroura/sentinel/ms/web/CurrentUserFilter.java) checks the signature before decoding the username and setting `currentUser`. An invalid signature yields 401. [RoleCheckInterceptor](../sentinel-ms-web/src/main/java/com/aroura/sentinel/ms/web/RoleCheckInterceptor.java) enforces `@RequireRole` on annotated endpoints and returns 403 for missing or disallowed roles. Unannotated handlers have no role requirement from this interceptor.
+
+### 6.4 Merchant scope
+
+[OrderQueryService](../services/logistics-service/src/main/java/com/aroura/logistics/service/OrderQueryService.java) uses the authenticated merchant's username to restrict both the count and the page query to matching merchants. The other allowed roles see orders across merchants. The response exposes `viewer`, `role`, `scoped` and `scope_user` for inspecting the applied scope.
+
+### 6.5 Internal calls and network boundaries
+
+Compose requires `SENTINEL_INTERNAL_SECRET`. For `/internal/**`, the filter expects a signed service identity in `X-Service-Name`. The [Feign interceptor](../sentinel-ms-web/src/main/java/com/aroura/sentinel/ms/web/feign/FeignInternalInterceptor.java) signs the logistics-to-agent request and the messaging-to-logistics receipt. The shared filter permits a default clock skew of 300 seconds. Running a service without the secret skips signature checking.
+
+The [message controller](../services/msg-service/src/main/java/com/aroura/sentinel/web/controller/SendController.java) exposes `/send`, `/batchSend` and `/recall` outside both `/api/**` and `/internal/**`. The two callers of `/send` forward the request ID without a service signature. The gateway has no route to these endpoints. Their reachability depends on network isolation. The stack uses plain HTTP between containers.
+
+## 7. Deployment and observability
+
+The [parent POM](../pom.xml) pins Spring Boot 2.7.18, Spring Cloud 2021.0.8 and Spring Cloud Alibaba 2021.0.6.2. CI builds with JDK 21. The Java images use Temurin 17 JRE. See [Quick start](../README.md#quick-start) for the environment file and startup command.
+
+### 7.1 Host access
+
+| Compose mode | Host ports | Scope |
+|---|---|---|
+| [Default](../infra/docker/compose.infra.yml) | `8080` gateway, `5175` frontend | The frontend maps `FRONTEND_PORT` to container port `5173`. These two mappings do not specify a loopback address. |
+| [Development override](../infra/docker/compose.dev.yml) | `8081–8084` services, `33061–33064` MySQL, `6381` Redis, `29092` Kafka, `2181` ZooKeeper, `8848/9848/9849` Nacos | `DEV_PORTS=1` adds these mappings on `127.0.0.1` only. |
+| `observability` profile | `9090` Prometheus, `9411` Zipkin | Both interfaces bind to `127.0.0.1`. |
+
+The SMS simulator remains internal. Kafka uses a single broker with ZooKeeper. Nacos runs standalone with embedded storage. [up.sh](../infra/tools/up.sh) packages the JARs, stages them under `dist/` and builds the containers. The gateway waits for Redis, Nacos, auth and logistics. It does not wait for agent or messaging. A successful login establishes gateway readiness but leaves notification processing unverified.
+
+### 7.2 Metrics and traces
+
+All five Java applications expose Actuator `health`, `info` and `prometheus` endpoints. The [Prometheus configuration](../infra/docker/prometheus/prometheus.yml) scrapes `/actuator/prometheus` on each container every 15 seconds. The gateway's own Actuator endpoints share its published port. The business services' endpoints stay on their individual service ports.
+
+Spring Cloud Sleuth supplies tracing context. Zipkin export defaults to disabled. Starting the `observability` profile provides a collector, but exporting spans also requires `ZIPKIN_ENABLED=true` in each participating application process.
+
+Compose reads `infra/docker/.env` for variable substitution. The [environment template](../infra/docker/.env.example) lists the demo settings. The current service `environment` blocks do not forward `ZIPKIN_ENABLED` or `DASHSCOPE_API_KEY`. Adding either value to that file alone does not set it inside the Java containers.
+
+### 7.3 Investigating one notification
+
+| Identifier | Where to find it | What it connects |
+|---|---|---|
+| `X-Request-Id` | [Gateway filter](../gateway/src/main/java/com/aroura/gateway/filter/RequestIdGlobalFilter.java), response header and service logs | A caller-provided or generated HTTP request ID, forwarded by Feign when available |
+| Sleuth `traceId` and `spanId` | Application logs and optionally Zipkin | Instrumented operations and their timing |
+| Business trace | [SentinelContext](../sentinel-logistics/src/main/java/com/aroura/sentinel/logistics/context/SentinelContext.java), `notification_record.trace_id`, `agent_call_log.trace_id` | The order, node, language and role for a logical notification |
+| Dispatch ID | `notification_record.dispatch_id`, task and receipt `bizId` | The current attempt. Each retry replaces this value. |
+
+For example, `OMT-SEED-0008|IN_TRANSIT|zh|buyer` is a business ID. Multiple attempts can share it. The [SMS schema](../services/msg-service/src/main/resources/db/migration/V1__baseline.sql) has no `bizId` column. When a row remains `SENT`, inspect the SMS results by recipient, template and time, then check the receipt listener logs. A phone-number match alone cannot identify a unique attempt.
+
+## 8. Verification
+
+[CI](../.github/workflows/ci.yml) runs Maven tests and a separate Compose deployment job on pull requests and pushes to `main`. The [notification tests](../services/logistics-service/src/test/java/com/aroura/logistics/service/LogisticsNotifyServiceTest.java) cover dispatch outcomes and recovery decisions. The [shared web tests](../sentinel-ms-web/src/test/java/com/aroura/sentinel/ms/web/) exercise identity verification.
+
+The [smoke script](../infra/tools/smoke_closed_loop.sh) logs in through the gateway, selects an order with a suitable phone number and no previous buyer notification, and submits an SMS with a fresh node value. It checks three results.
+
+| Database | Passing evidence |
 |---|---|
-| Service decomposition and its constraints | [DESIGN.md](../DESIGN.md) §1–2 |
-| Extension conventions | [DESIGN.md](../DESIGN.md) §3 |
-| Behavioural equivalence with the original monolith | [DESIGN.md](../DESIGN.md) §4 |
-| Gateway routing strategy | [DESIGN.md](../DESIGN.md) §7 |
-| Migration sequencing | [DESIGN.md](../DESIGN.md) §6 |
-| Measured performance | [BENCHMARKS.md](BENCHMARKS.md) |
+| Logistics | Latest matching notification for that order, node and buyer is `SENT` or `DISPATCHED`. |
+| Agent | The matching order and node have a `success` or `degraded` call log. |
+| Messaging | The latest SMS record for the phone has status `10`. |
 
----
+A passing run can use fallback text and finish before the callback arrives. It does not establish that a live model ran, a handset received an SMS or every receipt reached logistics. Conversely, logistics can continue during an agent outage while this test fails because it requires an agent audit row.
 
-**See also:** [BUSINESS.md](BUSINESS.md) · [BENCHMARKS.md](BENCHMARKS.md) · [DESIGN.md](../DESIGN.md) · [README.md](../README.md)
+For workload measurements, [BENCHMARKS.md](BENCHMARKS.md) records an earlier MySQL 5.7 run. [DESIGN.md](../DESIGN.md) explains the original service boundaries and extension conventions.

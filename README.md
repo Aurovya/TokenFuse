@@ -1,6 +1,6 @@
 # Sentinel
 
-**Proactive logistics exception detection with AI-driven closed-loop resolution.**
+**Sentinel helps logistics teams notify buyers about shipment delays and track whether the SMS provider accepted each message.**
 
 [![Java](https://img.shields.io/badge/Java-17%20%2F%2021-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.7-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
@@ -8,250 +8,138 @@
 [![Kafka](https://img.shields.io/badge/Kafka-2.6-231F20?logo=apachekafka)](https://kafka.apache.org/)
 [![Redis](https://img.shields.io/badge/Redis-6-DC382D?logo=redis&logoColor=white)](https://redis.io/)
 
----
+Follow a single order through a Spring Cloud gateway and four services. The local demo lets you sign in, query orders, generate a notification draft and send a templated SMS to a simulated provider. You can run it without a model API key.
 
-## What It Is
+[Architecture](#architecture) · [Quick start](#quick-start) · [Try the API](#try-the-api) · [Tests and local development](#tests-and-local-development)
 
-Parcels stall — at a hub, on a line-haul leg, at the last mile. In most networks nobody finds out until the customer complains, by which point the cost is already sunk: an inbound support ticket, a negotiated compensation, a merchant who trusts the platform a little less.
+## Architecture
 
-Sentinel turns tracking data into **timely, classified, acted-upon exceptions**. It watches in-flight shipments for dwell-time and SLA deviations, classifies what went wrong and who is liable, raises the work order, and notifies the right party in their own language — automatically.
+The [Vue console](frontend-vue/) sends `/api/` requests through [Nginx](frontend-vue/nginx.conf). API clients can call the gateway directly. Both paths use the same [gateway routes](gateway/src/main/resources/application.yml).
 
-The platform is built as a **microservice system with strict domain isolation**: five independently deployable services, each owning its own database, communicating only through thin REST contracts and Kafka events. See [BUSINESS.md](docs/BUSINESS.md) for the business model and [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system design.
-
----
-
-## Highlights
-
-- **AI-augmented, not AI-dependent.** Content is composed per recipient and language by a language model — but when the model is unavailable, notifications still go out using curated fallback copy, and the degradation is recorded. *(→ [ARCHITECTURE §10.4](docs/ARCHITECTURE.md))*
-- **Every service owns its data.** Four reserved databases, one per service, with cross-domain reads resolved by denormalised columns, REST, or events — and cross-database joins prohibited outright. *(→ [ARCHITECTURE §5](docs/ARCHITECTURE.md))*
-- **Merchant isolation enforced in the query layer**, not the UI. A merchant cannot see another merchant's orders no matter how the data is requested. *(→ [BUSINESS §3](docs/BUSINESS.md))*
-- **Single microservice gateway.** All requests enter through the gateway and route directly to the owning microservice. There is no monolith fallback dependency. *(→ [ARCHITECTURE §14](docs/ARCHITECTURE.md))*
-- **The closed loop is verified end to end.** A smoke script asserts the full path and the rows it must produce across three databases — and CI runs it on every change.
-- **Failure behaviour is designed, not accidental.** The AI service can be killed mid-flight without breaking notification delivery. *(→ [BENCHMARKS](docs/BENCHMARKS.md))*
-
----
-
-## Architecture at a Glance
-
-```
-Client ──▶ Gateway :8080 ──┬──▶ auth-service      :8081   sessions, credentials
-   (single entry point)    ├──▶ logistics-service :8083   orders, exception orchestration
-                           └──▶ agent-service     :8084   AI content generation
-
-        logistics ──▶ msg-service :8082 ──▶ Kafka ──▶ channel dispatch
+```mermaid
+flowchart TD
+    UI["Vue + Nginx · 5175"] --> GW["Gateway · 8080"]
+    API["API client"] --> GW
+    GW -->|Login and sessions| Auth["auth-service"]
+    GW -->|Orders and notifications| Logistics["logistics-service"]
+    Auth -->|Verification SMS| Msg["msg-service"]
+    Logistics -->|Request draft| Agent["agent-service"]
+    Logistics -->|Submit SMS| Msg
+    Msg -->|Publish task| Kafka[("Kafka")]
+    Kafka -->|Consume task| Handler["SMS handler in msg-service"]
+    Handler -->|Send| Stub["SMS stub"]
+    Handler -. Report channel result .-> Logistics
 ```
 
-| Service | Port | Owns | Role |
+[**Nacos**](infra/nacos/README.md) resolves service names and supplies optional configuration overrides. The gateway uses Spring Cloud LoadBalancer and route-level circuit breakers. Services call each other over HTTP with OpenFeign. Kafka separates message submission from channel processing inside `msg-service`.
+
+| Component | Port | MySQL database | Responsibility |
 |---|---:|---|---|
-| **gateway** | 8080 | — | Session validation, identity propagation, routing |
-| **auth-service** | 8081 | `sentinel_auth` | Login, sessions, verification codes, roles |
-| **msg-service** | 8082 | `sentinel_msg` | Message pipeline, deduplication, channel delivery |
-| **logistics-service** | 8083 | `sentinel_logistics` | Orders, tracking, work orders, notification orchestration |
-| **agent-service** | 8084 | `sentinel_agent` | LLM content generation, exception knowledge base |
+| [gateway](gateway/) | 8080 | — | Check bearer tokens against Redis, sign user identity headers and route requests |
+| [auth-service](services/auth-service/) | 8081 | `sentinel_auth` | Manage users, roles, Redis sessions and verification codes |
+| [msg-service](services/msg-service/) | 8082 | `sentinel_msg` | Render SMS templates, deduplicate messages in Redis, dispatch and report results |
+| [logistics-service](services/logistics-service/) | 8083 | `sentinel_logistics` | Scope order queries, coordinate notifications and retry failed submissions |
+| [agent-service](services/agent-service/) | 8084 | `sentinel_agent` | Prepare notification drafts and record how each draft was produced |
 
-The full service catalog, data ownership model, and security design are in [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Each business service has its own MySQL 8 instance and Flyway migrations under `src/main/resources/db/migration`. For example, the [order query](services/logistics-service/src/main/java/com/aroura/logistics/service/OrderQueryService.java) filters merchant orders using a local `merchant.owner_username` column, avoiding a join against the auth database.
 
----
+### What happens to one notification?
 
-## Quick Start
+An operator triggers the demo with `POST /api/logistics/notify/send`. The [business overview](docs/BUSINESS.md) also describes automatic detection and work orders. The [logistics application](services/logistics-service/src/main/java/com/aroura/logistics/LogisticsApplication.java) excludes the domain library's [scheduled anomaly scan](sentinel-logistics/src/main/java/com/aroura/sentinel/logistics/task/AnomalyScanTask.java), so a stalled parcel alone will not trigger this flow.
 
-**Prerequisites**
+1. **Check for a duplicate.** [Logistics](services/logistics-service/src/main/java/com/aroura/logistics/service/LogisticsNotifyService.java) checks the order number, shipment node and recipient role. By default, a matching `PENDING`, `SENT` or `DISPATCHED` record in the past 24 hours suppresses a new request.
+2. **Prepare the draft.** [ContentGenAgent](sentinel-agent/src/main/java/com/aroura/sentinel/agent/agent/ContentGenAgent.java) looks for a template by node and language, then tries Qwen via LangChain4j. A model error produces fallback text and a `degraded` log entry. If the agent service itself is unreachable, logistics supplies its own text.
+3. **Submit the SMS.** Logistics saves the draft and a unique dispatch ID in `notification_record` as `PENDING`. The [messaging adapter](services/logistics-service/src/main/java/com/aroura/logistics/client/MsgNotificationSender.java) calls `POST /send` with template **3**, the `orderNo` variable and the dispatch ID. Submission acceptance moves a pending record to `SENT`.
+4. **Process the receipt.** A Kafka consumer runs the SMS handler against the local stub. The [receipt listener](services/msg-service/src/main/java/com/aroura/msg/receipt/ReceiptEventListener.java) calls `POST /internal/notify/receipt` asynchronously. A matching positive receipt moves `PENDING` or `SENT` to `DISPATCHED`. This confirms channel acceptance only. A failed callback can leave the record at `SENT`.
 
-| Requirement | Notes |
-|---|---|
-| JDK 17 or 21 | Built and verified on 21 |
-| Maven 3.8+ | Or point `MAVEN_SETTINGS` at a custom `settings.xml` |
-| Docker Desktop | With Compose v2 |
+The [retry task](services/logistics-service/src/main/java/com/aroura/logistics/task/NotificationRetryTask.java) recovers initial submissions after 10 minutes and claimed retries after their 60-second lease expires. Each retry gets a fresh dispatch ID. Eligible failures use exponential backoff with a default limit of five counted failures. Missing recipients and disabled dispatch produce a terminal `SKIPPED` record.
 
-**One command**
+## Quick start
 
-```bash
-bash infra/tools/up.sh     # build jars → build images → start the full stack → wait for gateway → run acceptance
-bash infra/tools/down.sh   # stop the stack (volumes preserved; add -v to remove them)
-```
+Use **JDK 21** (the [CI](.github/workflows/ci.yml) build JDK), Maven, Docker with Compose v2, Bash and curl. The application images run on Java 17. Docker builds the Vue app as part of the stack.
 
-**Port exposure**
-
-The stack publishes only the gateway (`8080`) and the demo console (`5175`). The business services and their databases stay on the internal compose network.
-
-This is a security property, not tidiness. Downstream services trust the `X-User-Name` / `X-User-Role` headers unconditionally, so publishing `8081`–`8084` would let anyone who can reach the host forge those headers and bypass the gateway entirely. `agent-service`'s `/internal/**` and `msg-service`'s `/send` are not even under `/api`, so they sit outside the role interceptor's scope.
-
-To reach the debug ports from the host (a local MySQL client, calling `8081`–`8084` directly), opt in:
+From the repository root, create the local Compose environment if it does not already exist, then start the stack. The [sample credentials](infra/docker/.env.example) are for local use only.
 
 ```bash
-DEV_PORTS=1 bash infra/tools/up.sh
+test -f infra/docker/.env || cp infra/docker/.env.example infra/docker/.env
+bash infra/tools/up.sh
 ```
 
-The `compose.dev.yml` override adds them back bound to `127.0.0.1` only — other machines on the LAN still cannot reach them.
+[up.sh](infra/tools/up.sh) packages the services, builds the images, starts Compose and waits for a successful gateway login. The [smoke test](infra/tools/smoke_closed_loop.sh) then prints the following line on success.
 
-**What success looks like**
-
-```
-== 5/5 等网关并验收 ==
-gateway ready ~25s
+```text
 ✅ SMOKE PASS：登录+通知闭环三库落行
 ```
 
-The acceptance script logs in through the gateway, triggers a notification, and asserts that the expected rows landed across three separate databases. It passing means the whole loop works — not merely that the services started.
+The test picks a seeded order, requests a buyer SMS and checks three databases. It allows time for Kafka processing and accepts either logistics status below because the receipt arrives asynchronously.
 
-**<details><summary>Manual steps (equivalent, for inspection)</summary>**
+| Record | Passing result |
+|---|---|
+| `sentinel_logistics.notification_record` | `SENT` or `DISPATCHED` for the order, node and buyer |
+| `sentinel_agent.agent_call_log` | `success` or `degraded` for the order and node |
+| `sentinel_msg.sms_record` | Status `10` for the buyer's phone number |
 
-```bash
-# 1) Build all service jars
-mvn -N install -q
-mvn -pl services/auth-service,services/msg-service,services/logistics-service,services/agent-service,gateway \
-    -am package -DskipTests
+Open the [Vue console](http://localhost:5175) or call the gateway at `http://localhost:8080`. These are the only ports published by default. If 5175 is unavailable, set `FRONTEND_PORT` in `infra/docker/.env`. If you change `MYSQL_ROOT_PASSWORD`, export the same value in the shell running the smoke test.
 
-# 2) Stage artifacts where the Dockerfiles expect them
-mkdir -p dist
-cp services/{auth,msg,logistics,agent}-service/target/*.jar dist/
-cp gateway/target/sentinel-gateway.jar dist/
+## Try the API
 
-# 3) Build images and start the stack
-cd infra/docker
-docker compose -f compose.infra.yml build
-docker compose -f compose.infra.yml up -d
-
-# 4) Inspect
-docker compose -f compose.infra.yml ps
-```
-
-</details>
-
----
-
-## Try It
+Run these commands in the same Bash session against the local demo. The login uses the URL-encoded username `张伟`. The example sends a notification for [seed order](services/logistics-service/src/main/resources/db/migration/V1__baseline.sql) `OMT-SEED-0008` at its `IN_TRANSIT` node.
 
 ```bash
-# Log in through the gateway
-TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/login \
-  -d "username=张伟&password=Admin@123" | grep -oE '"token":"[a-f0-9]+"' | cut -d'"' -f4)
+GW=http://localhost:8080
+TOKEN=$(curl -fsS "$GW/api/auth/login" \
+  --data 'username=%E5%BC%A0%E4%BC%9F&password=Admin@123' \
+  | grep -oE '"token":"[a-f0-9]+"' | head -1 | cut -d'"' -f4)
 
-# Trigger a notification; logistics orchestrates agent → msg
-curl -s -X POST "http://localhost:8080/api/logistics/notify/send?orderNo=<ORDER>&node=IN_TRANSIT&role=buyer&channel=sms" \
+curl -fsS "$GW/api/logistics/orders?page=1&size=5" \
   -H "Authorization: Bearer $TOKEN"
+
+curl -fsS -X POST "$GW/api/logistics/notify/send" \
+  -H "Authorization: Bearer $TOKEN" \
+  --data 'orderNo=OMT-SEED-0008&node=IN_TRANSIT&role=buyer&channel=sms'
 ```
 
-**Negative cases** — both should be rejected:
+The order response includes `viewer`, `role`, `scoped` and `rows`. The notification response includes the saved record under `notification`. A suppressed duplicate returns `"notification": null`. Only `ADMIN` and `OPERATOR` can trigger a notification.
 
-```bash
-curl -i "http://localhost:8080/api/logistics/orders"                      # no token → 401
-curl -i "http://localhost:8083/api/logistics/orders"                      # bypassing the gateway → no identity → 403
-```
-
-**Demo accounts**
+### Local demo accounts
 
 | Username | Password | Role |
 |---|---|---|
-| `张伟` | `Admin@123` | ADMIN — default account |
+| `张伟` | `Admin@123` | ADMIN |
 | `刘洋` | `Operator@123` | OPERATOR |
 | `王芳` | `Cs@123` | CUSTOMER_SERVICE |
 | `陈浩` | `Merchant@123` | MERCHANT — sees only their own orders |
 | `赵敏` | `Finance@123` | FINANCE |
 
----
+## Tests and local development
 
-## Verified Results
-
-Measured locally under Docker on a development workstation. **These are not production figures** — they demonstrate that the loop holds under load and under partial failure, not a capacity claim.
-
-| Scenario | Result |
-|---|---|
-| Closed loop under concurrency | All requests succeeded; Kafka consumer lag returned to zero |
-| Notification completion | Every notification reached `SENT` |
-| Delivery records | Every message recorded as delivered |
-| **AI service stopped mid-flight** | All requests succeeded via degradation; the closed loop still completed |
-| Unit tests | All passing |
-
-Full methodology, raw figures, and reproduction commands: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
-
----
-
-## Frontend Entry Points
-
-| Entry point | Port | Description |
-|---|---:|---|
-| Minimal demo console | 5175 | Logs in, lists merchant-scoped orders, triggers the closed loop. Exercises the complete microservice slice with no monolith dependency |
-
----
-
-## Repository Layout
-
-```
-sentinel-common / support / service-api         Shared libraries
-sentinel-handler                                Message pipeline and channel handlers
-sentinel-ms-web                                 Shared web layer: identity filter, role interceptor, VO
-sentinel-logistics / sentinel-agent           Business domain libraries
-services/{auth,msg,logistics,agent}-service   The four independently deployable services
-gateway                                       Entry point: authentication and routing
-infra/docker/compose.infra.yml                Full infrastructure topology
-infra/mysql/<service>/init/*.sql              Per-service database initialisation
-infra/tools/smoke_closed_loop.sh              End-to-end acceptance
-frontend-vue/                                 Demo console
-docs/                                         Business, architecture, and benchmark documentation
-```
-
----
-
-## Technology Stack
-
-| Layer | Choice |
-|---|---|
-| Language / runtime | Java 17 baseline, verified on 21 |
-| Framework | Spring Boot 2.7, Spring Cloud 2021 |
-| Persistence | MySQL 8.0 — one dedicated instance per service |
-| Session / dedup store | Redis 6 |
-| Messaging | Kafka 2.6 |
-| AI | LangChain4j with DashScope (Qwen) |
-| Frontend | Vue 3 |
-| Packaging | Docker Compose |
-
-> **Note on the baseline.** Spring Boot 2.7 predates the `jakarta.*` namespace and several components are past upstream support. This is a reference implementation, not a production-readiness claim; the upgrade path is documented in [ARCHITECTURE §16](docs/ARCHITECTURE.md).
-
----
-
-## Testing
+Run the backend tests with the same Maven steps as CI.
 
 ```bash
-mvn -pl sentinel-logistics,sentinel-agent,sentinel-service-api-impl -am test
+mvn -B -ntp -N install
+mvn -B -ntp test
 ```
 
-The end-to-end acceptance script is the more meaningful check — it validates the business contract rather than individual units:
+With the stack running, inspect the services or repeat the smoke test. Docker mode runs the database checks inside the containers, so the host needs no MySQL client.
 
 ```bash
-bash infra/tools/smoke_closed_loop.sh
+docker compose -f infra/docker/compose.infra.yml ps
+SMOKE_DOCKER=1 bash infra/tools/smoke_closed_loop.sh
 ```
 
----
+- **Debug ports.** Start with `DEV_PORTS=1 bash infra/tools/up.sh` to add the [loopback-only mappings](infra/docker/compose.dev.yml) for services, databases, Nacos, Redis, Kafka and ZooKeeper.
+- **Observability.** The [Compose file](infra/docker/compose.infra.yml) provides Prometheus and Zipkin under the optional `observability` profile. Trace export is disabled by default. Starting Zipkin alone leaves export disabled.
+- **Shutdown.** Run `bash infra/tools/down.sh` to stop the default stack and retain its data volumes.
 
-## Documentation
+## Further reading
 
-| Document | Audience | Covers |
-|---|---|---|
-| [docs/BUSINESS.md](docs/BUSINESS.md) | Product, operations, stakeholders | The problem, roles, domain model, lifecycle, exception handling, AI's business role |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engineers | Services, data ownership, security model, contracts, failure modes, deployment |
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Anyone evaluating behaviour | Raw measurements and reproduction steps — the single source of every performance figure |
-| [DESIGN.md](DESIGN.md) | Contributors | Decision records and their rationale *(Chinese)* |
+| Guide | What to look for |
+|---|---|
+| [Business overview](docs/BUSINESS.md) | Shipment lifecycle, exception types, roles and the broader product workflow |
+| [Architecture](docs/ARCHITECTURE.md) and [design notes](DESIGN.md) | Domain boundaries and design rationale. For current routing, retries and observability, use the implementation links above. |
+| [Nacos guide](infra/nacos/README.md) | Service discovery, configuration overrides and refresh behavior |
+| [Benchmarks](docs/BENCHMARKS.md) | Historical Docker measurements on MySQL 5.7, including concurrency and agent outages |
 
----
+## Credits and license
 
-## Project Status
-
-Capabilities are labelled by how far they have been carried, so nothing is overstated:
-
-| Status | Meaning | Examples |
-|---|---|---|
-| **Shipped** | Implemented and reachable through the platform's interfaces | Notification closed loop, gateway authentication, merchant data isolation, AI degradation, message deduplication |
-| **Implemented, not yet exposed** | Present in the codebase and unit-tested, but not reachable via an endpoint | Five of the six AI capabilities — exception diagnosis, work-order triage, intent routing, channel recommendation, delivery estimation |
-| **Served by the platform** | Available in the product, provided by a separate backend while migration completes | Full order management, billing, inventory, returns |
-| **Planned** | Not implemented | Distributed tracing and metrics, service registry, container orchestration, event-sourced closed loop |
-
-**Known limitations** — the most significant being that failed notification dispatch has no automatic retry, and there is no distributed tracing or metrics export. Both are documented rather than hidden: see [ARCHITECTURE §17](docs/ARCHITECTURE.md).
-
----
-
-## Credits
-
-The message delivery engine and several domain libraries derive from **[austin](https://github.com/ZhongFuCheng3y/austin)**, an open-source notification platform. This project adapts them into a decomposed, domain-isolated architecture with an added AI layer and logistics domain model.
-
-**License: TBD.** No license file is currently included in this repository, which means the code is not yet formally licensed for reuse and redistribution. This should be resolved before any external distribution, particularly given the upstream derivation noted above.
+The message delivery engine and several domain libraries derive from [austin](https://github.com/ZhongFuCheng3y/austin). See the repository's [Apache License 2.0](LICENSE).

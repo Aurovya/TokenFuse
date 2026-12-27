@@ -28,6 +28,24 @@
 - `service-api`：发送与撤回领域协议；
 - `shared-web`：身份头过滤、角色校验和共享 Web 配置。
 
+### 物流通知与消息引擎的边界
+
+物流服务决定通知谁、何时发送、怎样处理回执和重试。消息引擎沿用 [austin](https://github.com/ZhongFuCheng3y/austin) 的发送管线，负责渲染模板、投递 Kafka 任务和调用短信渠道。
+
+```mermaid
+flowchart LR
+    A[通知接口] --> L[LogisticsNotifyService]
+    R[补偿任务] --> L
+    L --> D[(notification_record)]
+    L --> P[NotificationSender]
+    M[MsgNotificationSender] -. 实现 .-> P
+    M --> F[MsgClient]
+    F --> S[msg-service]
+    S -->|异步回执| L
+```
+
+[NotificationSender](services/logistics-service/src/main/java/com/aroura/logistics/service/NotificationSender.java) 是物流服务定义的发送接口。替换消息引擎时，在适配层处理请求参数、模板变量和受理码，保留物流侧的订单校验、回执和退避规则。短信正文由消息模板生成，AI 草稿单独保存在物流库中。
+
 ## 3. 扩展新服务
 
 新增业务域时按以下顺序实现：
@@ -40,9 +58,10 @@
 
 ## 4. 一致性约束
 
-- **业务写入**：先写所属服务数据库，再通过 Outbox 记录待发布事件。
-- **事件投递**：Dispatcher 负责将 Outbox 事件发布到 Kafka，并支持重试。
-- **消费幂等**：消费端使用事件唯一键去重，重复投递不重复执行副作用。
+- **业务写入**：物流库先保存 `PENDING` 及本次 `dispatch_id`，再调用消息服务。消息服务异步提交 Kafka，当前链路没有事务 Outbox。提交成功只表示消息服务受理。
+- **回执归属**：`trace_id` 保留订单、节点、语言和角色。每次投递在它后面追加 UUID 形成 `dispatch_id`，由消息服务作为 `bizId` 原样回传。旧回执只能匹配投递标识为空且能唯一定位的历史记录。
+- **并发更新**：数据库同时校验记录主键、投递标识和前置状态。提交成功只将 `PENDING` 转为 `SENT`。回执可将 `PENDING` 或 `SENT` 直接转为 `DISPATCHED` 或 `FAILED`。同次投递的后续响应不能覆盖已落库的渠道结果。
+- **补偿**：重试认领时原子更新投递标识、状态和租约。过期的租约由补偿任务回收。回执丢失可能使记录停在 `SENT`，系统不会仅因缺少回执自动重发。
 - **缓存一致性**：Redis 只保存会话、去重窗口和可重建缓存，业务事实以 MySQL 为准。
 - **跨服务关联**：使用业务 ID 和 `traceId` 关联日志，不跨库 `JOIN`。
 
@@ -52,6 +71,7 @@
 |---|---|
 | Gateway 登录与身份传播 | 经 Gateway 登录并访问受保护接口 |
 | 通知闭环 | 触发通知，检查 Logistics、Agent、Msg 三个库 |
+| 通知协议与状态 | `mvn -B -ntp -pl services/logistics-service -am test`，覆盖适配层、提前回执、历史回执和重试认领 |
 | 降级能力 | 不配置模型 Key 或停止 Agent 服务后重复触发 |
 | 鉴权边界 | 无 token 预期 401，绕过 Gateway 直连预期 403 |
 | 容器化启动 | `infra/tools/up.sh` 启动并执行 smoke |
