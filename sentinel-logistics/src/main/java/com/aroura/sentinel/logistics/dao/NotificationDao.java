@@ -34,10 +34,14 @@ public class NotificationDao {
      * 那是个前导通配符的全表扫，且并发下可能取到别人的行、把状态改到错误的对象上。
      */
     public long insert(String orderNo, String node, String role, String channel, String content, String language, String status, String traceId) {
+        return insert(orderNo, node, role, channel, content, language, status, traceId, null);
+    }
+
+    public long insert(String orderNo, String node, String role, String channel, String content, String language, String status, String traceId, String dispatchId) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(con -> {
             PreparedStatement ps = con.prepareStatement(
-                    "INSERT INTO notification_record (order_no, node, role, channel, content, language, status, trace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO notification_record (order_no, node, role, channel, content, language, status, trace_id, dispatch_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, orderNo);
             ps.setString(2, node);
@@ -47,6 +51,7 @@ public class NotificationDao {
             ps.setString(6, language);
             ps.setString(7, status);
             ps.setString(8, traceId);
+            ps.setString(9, dispatchId);
             return ps;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -106,57 +111,48 @@ public class NotificationDao {
         return result;
     }
 
-    /**
-     * 按 trace_id 定位通知记录。
-     * <p>
-     * 回执是从 msg-service 绕回来的，它只知道 trace_id（bizId），不知道本表的自增主键。
-     * trace_id 上有索引（idx_trace_id），这条查询走索引。
-     */
-    public Map<String, Object> findByTraceId(String traceId) {
+    public Map<String, Object> findForReceipt(String bizId) {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT * FROM notification_record WHERE trace_id = ? AND is_deleted = 0 ORDER BY id DESC LIMIT 1",
-                traceId);
-        return rows.isEmpty() ? null : rows.get(0);
+                "SELECT id, order_no, status, retry_count, dispatch_id FROM notification_record "
+                        + "WHERE is_deleted = 0 AND (dispatch_id = ? OR (dispatch_id IS NULL AND trace_id = ?)) LIMIT 2",
+                bizId, bizId);
+        return rows.size() == 1 ? rows.get(0) : null;
     }
 
-    /**
-     * 回执确认渠道已受理：SENT → DISPATCHED。
-     * <p>
-     * 严格限定只从 SENT 迁移：回执可能重复到达或乱序，若不加前置状态条件，
-     * 一条已经 DISPATCHED 或已被补偿重投过的记录会被改回去。
-     *
-     * @return 实际影响行数；0 表示记录不在 SENT，回执被忽略（正常情况）
-     */
-    public int markDispatched(Long id) {
+    private static final String CURRENT_ATTEMPT = "WHERE id = ? AND dispatch_id <=> ? AND is_deleted = 0 ";
+
+    public int markDispatched(Long id, String dispatchId) {
         return jdbcTemplate.update(
                 "UPDATE notification_record SET status = 'DISPATCHED', next_retry_at = NULL, last_error = NULL "
-                        + "WHERE id = ? AND status = 'SENT' AND is_deleted = 0",
-                id);
+                        + CURRENT_ATTEMPT + "AND status IN ('PENDING', 'SENT')",
+                id, dispatchId);
     }
 
     /** 投递成功：清空错误与重试时间。 */
-    public void markSent(Long id) {
-        jdbcTemplate.update(
-                "UPDATE notification_record SET status = 'SENT', last_error = NULL, next_retry_at = NULL WHERE id = ? AND is_deleted = 0",
-                id);
+    public int markSent(Long id, String dispatchId) {
+        return jdbcTemplate.update(
+                "UPDATE notification_record SET status = 'SENT', last_error = NULL, next_retry_at = NULL "
+                        + CURRENT_ATTEMPT + "AND status = 'PENDING'",
+                id, dispatchId);
     }
 
     /** 无接收方/未启用投递：显式标记为跳过，避免与「卡住的 PENDING」混为一谈。 */
-    public void markSkipped(Long id, String reason) {
+    public void markSkipped(Long id, String dispatchId, String reason) {
         jdbcTemplate.update(
-                "UPDATE notification_record SET status = 'SKIPPED', last_error = ?, next_retry_at = NULL WHERE id = ? AND is_deleted = 0",
-                reason, id);
+                "UPDATE notification_record SET status = 'SKIPPED', last_error = ?, next_retry_at = NULL "
+                        + CURRENT_ATTEMPT + "AND status = 'PENDING'",
+                reason, id, dispatchId);
     }
 
     /**
      * 投递失败：登记失败原因、累计重试次数、设置退避后的下次重试时间。
      * retry_count 在 SQL 里自增，避免读改写竞态。
      */
-    public void markFailed(Long id, String error, Timestamp nextRetryAt) {
-        jdbcTemplate.update(
+    public int markFailed(Long id, String dispatchId, String error, Timestamp nextRetryAt) {
+        return jdbcTemplate.update(
                 "UPDATE notification_record SET status = 'FAILED', last_error = ?, next_retry_at = ?, retry_count = retry_count + 1 "
-                        + "WHERE id = ? AND is_deleted = 0",
-                error == null ? null : (error.length() > 255 ? error.substring(0, 255) : error), nextRetryAt, id);
+                        + CURRENT_ATTEMPT + "AND status IN ('PENDING', 'SENT')",
+                error == null ? null : (error.length() > 255 ? error.substring(0, 255) : error), nextRetryAt, id, dispatchId);
     }
 
     /**
@@ -166,17 +162,16 @@ public class NotificationDao {
      * 买家收到重复短信。这里把「领取」做成单条 UPDATE —— 只有把 next_retry_at
      * 推到未来且条件仍成立的那一个实例改动 1 行，其余返回 0 行，自然放弃。
      * <p>
-     * 用租约（lease）而不是新状态：认领后若本实例崩溃，租约到期记录会重新可被领取，
-     * 不需要额外的超时清理。租约需大于单次投递耗时（REST 超时 8s，取 60s 足够）。
+     * 认领时换用新的投递标识并进入 PENDING，租约过期后由 reapStalePending 回收。
      *
      * @return true 表示本次调用者成功认领，可以投递
      */
-    public boolean claimForRetry(Long id, int maxAttempts, int leaseSeconds) {
+    public boolean claimForRetry(Long id, String dispatchId, int retryCount, int maxAttempts, int leaseSeconds) {
         int updated = jdbcTemplate.update(
-                "UPDATE notification_record SET next_retry_at = DATE_ADD(NOW(), INTERVAL ? SECOND) "
-                        + "WHERE id = ? AND status = 'FAILED' AND retry_count < ? "
+                "UPDATE notification_record SET status = 'PENDING', dispatch_id = ?, next_retry_at = DATE_ADD(NOW(), INTERVAL ? SECOND) "
+                        + "WHERE id = ? AND status = 'FAILED' AND retry_count = ? AND retry_count < ? "
                         + "AND next_retry_at IS NOT NULL AND next_retry_at <= NOW() AND is_deleted = 0",
-                leaseSeconds, id, maxAttempts);
+                dispatchId, leaseSeconds, id, retryCount, maxAttempts);
         return updated == 1;
     }
 
@@ -200,20 +195,21 @@ public class NotificationDao {
         return jdbcTemplate.update(
                 "UPDATE notification_record SET status = 'FAILED', last_error = 'stale PENDING: 落库后未完成投递', "
                         + "next_retry_at = NOW() WHERE status = 'PENDING' AND is_deleted = 0 "
-                        + "AND created_at < DATE_SUB(NOW(), INTERVAL ? MINUTE) LIMIT ?",
+                        + "AND ((next_retry_at IS NULL AND created_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)) "
+                        + "OR next_retry_at <= NOW()) LIMIT ?",
                 staleMinutes, limit);
     }
 
     /**
      * 判断某订单在某节点、某角色近 N 小时内是否已通知过（用于 24h 去重）。
      * <p>
-     * 只统计 SENT 与 PENDING：FAILED 代表没真正触达，SKIPPED 代表本就不该发 ——
+     * 统计 SENT、DISPATCHED 与 PENDING：FAILED 代表没真正触达，SKIPPED 代表本就不该发 ——
      * 把它们计入「已通知」会让一次失败挡住之后 24 小时内的所有重发。
      */
     public boolean existsRecent(String orderNo, String node, String role, int hours) {
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM notification_record WHERE order_no = ? AND node = ? AND role = ? "
-                        + "AND status IN ('SENT', 'PENDING') "
+                        + "AND status IN ('SENT', 'DISPATCHED', 'PENDING') "
                         + "AND is_deleted = 0 AND created_at > DATE_SUB(NOW(), INTERVAL " + hours + " HOUR)",
                 Integer.class, orderNo, node, role);
         return count != null && count > 0;

@@ -2,18 +2,18 @@ import request from './request'
 
 // ===================== 登录 =====================
 export const login = (username, password, remember = false) =>
-  request.post('/auth/login', null, { params: { username, password, remember } })
+  request.post('/auth/login', new URLSearchParams({ username, password, remember }))
 export const logout = () => request.post('/auth/logout')
 export const me = () => request.get('/auth/me')
 export const updateAvatar = (data) => request.post('/auth/avatar', data)
 // 手机验证码：scene=login(须已注册)/register(须未注册)；remember 决定长效会话
 export const smsSend = (phone, scene = 'login') =>
-  request.post('/auth/sms/send', null, { params: { phone, scene } })
+  request.post('/auth/sms/send', new URLSearchParams({ phone, scene }))
 export const smsLogin = (phone, code, remember = false) =>
-  request.post('/auth/sms/login', null, { params: { phone, code, remember } })
+  request.post('/auth/sms/login', new URLSearchParams({ phone, code, remember }))
 // 注册：手机验证码 + 设密码（username=phone，默认角色由后端配置）；重置：验证码 + 新密码
-export const smsRegister = (phone, code, username, password, nickname = '') =>
-  request.post('/auth/sms/register', null, { params: { phone, code, username, password, nickname } })
+export const smsRegister = (phone, code, password, nickname = '') =>
+  request.post('/auth/sms/register', new URLSearchParams({ phone, code, password, nickname }))
 // 邮箱验证码：scene=login(须已注册)/register(须未注册)/reset
 export const emailSend = (email, scene = 'login') =>
   request.post('/auth/email/send', null, { params: { email, scene } })
@@ -25,18 +25,20 @@ export const emailReset = (email, code, newPassword) =>
   request.post('/auth/email/reset', null, { params: { email, code, newPassword } })
 
 export const smsReset = (phone, code, newPassword) =>
-  request.post('/auth/sms/reset', null, { params: { phone, code, newPassword } })
+  request.post('/auth/sms/reset', new URLSearchParams({ phone, code, newPassword }))
 
 // ===================== 物流 =====================
-export const orderList = (params) => request.get('/logistics/order/list', { params })
-export const orderDetail = (orderNo) => request.get(`/logistics/order/${orderNo}`)
-export const track = (orderNo) => request.get(`/logistics/track/${orderNo}`)
+export const orderList = (params) => request.get('/logistics/orders', { params })
+export const orderOptions = () => request.get('/logistics/order-options')
+export const orderDetail = (orderNo) => request.get(`/logistics/orders/${encodeURIComponent(orderNo)}`)
+export const track = (orderNo) => request.get(`/logistics/orders/${encodeURIComponent(orderNo)}/tracks`)
 export const logisticsNodes = () => request.get('/logistics/nodes')
 
 // ===================== 通知 =====================
-export const notifStats = () => request.get('/notification/stats')
-export const notifList = (params) => request.get('/notification/list', { params })
-export const notifSend = (params) => request.post('/notification/send', null, { params })
+export const notifStats = () => request.get('/logistics/notify/stats')
+export const notifList = (params) => request.get('/logistics/notify/records', { params })
+export const notifSend = (params) => request.post('/logistics/notify/send', new URLSearchParams(params))
+export const notifDetail = (id) => request.get(`/logistics/notify/records/${id}`)
 export const notifResend = (id) => request.post(/notification//resend)
 
 // ===================== 工单 =====================
@@ -132,11 +134,15 @@ export const productDelete = (id) => request.delete(`/tms/product/${id}`)
 // ===================== TMS 履约闭环 =====================
 export const tmsQuote = (data) => request.post('/tms/quote', data)
 export const tmsQuoteCompare = (data) => request.post('/tms/quote/compare', data)
-export const globalSearch = (keyword) => request.get('/tms/search', { params: { keyword } })
+export const globalSearch = async (keyword) => ({
+  orders: (await orderList({ keyword, page: 1, perPage: 10 })).rows,
+  waybills: [],
+  merchants: []
+})
 export const tmsOrderCreate = (data) => request.post('/tms/order/create', data)
-export const tmsOrderList = (params) => request.get('/tms/order/list', { params })
-export const tmsOrderDetail = (orderNo) => request.get(`/tms/order/${orderNo}`)
-export const tmsOrderTracks = (orderNo) => request.get(`/tms/order/${orderNo}/tracks`)
+export const tmsOrderList = orderList
+export const tmsOrderDetail = orderDetail
+export const tmsOrderTracks = track
 export const tmsAdvance = (orderNo) => request.post(`/tms/order/${orderNo}/advance`)
 export const tmsInjectAnomaly = (orderNo, type) => request.post(`/tms/order/${orderNo}/anomaly`, null, { params: { type } })
 export const tmsUpdateOrder = (orderNo, data) => request.put(`/tms/order/${orderNo}`, data)
@@ -164,11 +170,11 @@ export const billMerchantSelf = () => request.get('/tms/bill/merchant/self')
 export const billAddWaybill = (id, waybillNo) => request.post(`/tms/bill/${id}/add-waybill`, null, { params: { waybillNo } })
 
 // ===================== TMS 看板 =====================
-export const tmsOverview = () => request.get('/tms/dashboard/overview')
-export const tmsOrderTrend = () => request.get('/tms/dashboard/order-trend')
-export const tmsCarrierVolume = () => request.get('/tms/dashboard/carrier-volume')
+export const tmsOverview = () => request.get('/logistics/dashboard/overview')
+export const tmsOrderTrend = () => request.get('/logistics/dashboard/order-trend')
+export const tmsCarrierVolume = () => request.get('/logistics/dashboard/carrier-volume')
 export const sellerDashboard = (merchantId) => request.get('/tms/dashboard/seller', { params: { merchantId } })
-export const channelMix = () => request.get('/tms/dashboard/channel-mix')
+export const channelMix = () => request.get('/logistics/dashboard/channel-mix')
 export const anomalyRate = () => request.get('/tms/dashboard/anomaly-rate')
 export const settlement = () => request.get('/tms/dashboard/settlement')
 
@@ -236,7 +242,7 @@ export const roleUpdate = (id, data) => request.put(`/sys/role/${id}`, data)
 export const roleToggle = (id) => request.post(`/sys/role/${id}/toggle`)
 export const roleMenus = (code) => request.get(`/sys/role/${code}/menus`)
 export const roleSaveMenus = (code, paths) => request.post(`/sys/role/${code}/menus`, { paths })
-export const myPermissions = () => request.get('/sys/me/permissions')
+export const myPermissions = () => request.get('/auth/permissions/me')
 
 // ===================== 订单审核 =====================
 export const orderReviewList = (params) => request.get('/tms/order/review-list', { params })

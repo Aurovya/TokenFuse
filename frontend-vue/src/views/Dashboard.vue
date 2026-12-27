@@ -55,11 +55,11 @@ const AXIS = '#dcdfe6'
 
 const kpis = ref([
   { label: '履约订单', value: '-', color: ACCENT, bg: 'rgba(8,145,178,.10)', icon: 'Tickets', to: '/tms/order' },
-  { label: '在途', value: '-', color: ACCENT, bg: 'rgba(8,145,178,.10)', icon: 'Van', to: '/tms/order?node=IN_TRANSIT' },
+  { label: '在途', value: '-', color: ACCENT, bg: 'rgba(8,145,178,.10)', icon: 'Van', to: '/tms/order?node=SHIPPED' },
   { label: '已签收', value: '-', color: ACCENT, bg: 'rgba(8,145,178,.10)', icon: 'CircleCheck', to: '/tms/order?node=DELIVERED' },
-  { label: '异常单', value: '-', color: '#e6653c', bg: 'rgba(230,101,60,.10)', icon: 'Warning', to: '/tms/order?node=CUSTOMS_DELAY' },
+  { label: '异常单', value: '-', color: '#e6653c', bg: 'rgba(230,101,60,.10)', icon: 'Warning', to: '/tms/order?node=ANOMALY' },
   { label: '运费总额(¥)', value: '-', color: ACCENT, bg: 'rgba(8,145,178,.10)', icon: 'Money', to: '/tms/order' },
-  { label: '待处理工单', value: '-', color: ACCENT, bg: 'rgba(8,145,178,.10)', icon: 'Document', to: '/workorder' }
+  { label: '待处理工单', value: '-', color: ACCENT, bg: 'rgba(8,145,178,.10)', icon: 'Document' }
 ])
 
 const router = useRouter()
@@ -100,7 +100,7 @@ async function loadTrend() {
     for (let i = 6; i >= 0; i--) {
       const d = new Date()
       d.setDate(d.getDate() - i)
-      const key = d.toISOString().slice(0, 10)
+      const key = [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-')
       dates.push(key.slice(5))
       const hit = trend.find((t) => String(t.date).slice(0, 10) === key)
       cnts.push(hit ? Number(hit.cnt) : 0)

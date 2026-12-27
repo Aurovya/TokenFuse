@@ -1,12 +1,12 @@
 <template>
   <div>
     <div class="nt-banner">
-      <div class="nt-head"><el-icon :size="15"><Bell /></el-icon><span class="nt-title">通知中心</span><span class="nt-tip">订单走到关键节点，系统会主动给买家/商家发消息</span></div>
+      <div class="nt-head"><el-icon :size="15"><Bell /></el-icon><span class="nt-title">通知中心</span><span class="nt-tip">查看买家短信的提交、重试和渠道受理状态</span></div>
       <div class="nt-stats">
         <div class="nt-stat"><div class="nt-num">{{ stats.todayCount ?? 0 }}</div><div class="nt-label">今日通知</div></div>
-        <div class="nt-stat"><div class="nt-num">{{ fmtRate(stats.successRate) }}%</div><div class="nt-label">送达成功率</div></div>
-        <div class="nt-stat"><div class="nt-num">{{ stats.totalChannels ?? 0 }}</div><div class="nt-label">在用触达渠道</div></div>
-        <div class="nt-stat"><div class="nt-num">{{ stats.activeOrders ?? 0 }}</div><div class="nt-label">近7日触达订单</div></div>
+        <div class="nt-stat"><div class="nt-num">{{ stats.dispatchedCount ?? 0 }}</div><div class="nt-label">渠道已受理</div></div>
+        <div class="nt-stat"><div class="nt-num">{{ stats.totalChannels ?? 0 }}</div><div class="nt-label">历史渠道数</div></div>
+        <div class="nt-stat"><div class="nt-num">{{ stats.activeOrders ?? 0 }}</div><div class="nt-label">近7日通知订单</div></div>
       </div>
     </div>
 
@@ -23,10 +23,15 @@
             <el-option label="飞书" value="feishu" />
           </el-select>
         </el-form-item>
-        <el-form-item label="送达状态">
+        <el-form-item label="创建时间">
+          <el-date-picker v-model="dates" type="daterange" value-format="YYYY-MM-DD" start-placeholder="开始日期" end-placeholder="结束日期" @change="reload" />
+        </el-form-item>
+        <el-form-item label="处理状态">
           <el-select v-model="query.status" placeholder="全部状态" clearable style="width: 150px" @change="reload">
-            <el-option label="已送达" value="SENT" />
-            <el-option label="待发送" value="PENDING" />
+            <el-option label="消息服务已受理" value="SENT" />
+            <el-option label="渠道已受理" value="DISPATCHED" />
+            <el-option label="已跳过" value="SKIPPED" />
+            <el-option label="待提交" value="PENDING" />
             <el-option label="发送失败" value="FAILED" />
           </el-select>
         </el-form-item>
@@ -49,12 +54,11 @@
               <span class="nt-node">{{ nodeLabel(row.node) }}</span>
               <el-tag size="small" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
             </div>
-            <div class="nt-content">{{ row.content }}</div>
+            <div class="nt-content">草稿 · {{ row.content }}</div>
             <div class="nt-meta">{{ roleLabel(row.role) }} · {{ channelLabel(row.channel) }} · {{ langLabel(row.language) }} · {{ fmt(row.created_at) }}</div>
           </div>
           <div class="nt-actions">
-            <el-button v-if="row.status === 'FAILED'" size="small" link type="warning" :loading="resendingId === row.id" @click="resend(row)">补发</el-button>
-            <el-button v-else size="small" link type="primary" @click="openDetail(row)">详情</el-button>
+            <el-button size="small" link type="primary" @click="openDetail(row)">详情</el-button>
           </div>
         </div>
       </div>
@@ -68,9 +72,13 @@
           <el-descriptions-item label="订单号">{{ detail.order_no }}</el-descriptions-item>
           <el-descriptions-item label="接收对象">{{ roleLabel(detail.role) }} · {{ langLabel(detail.language) }} · {{ channelLabel(detail.channel) }}</el-descriptions-item>
           <el-descriptions-item label="触发节点">{{ nodeLabel(detail.node) }}</el-descriptions-item>
-          <el-descriptions-item label="发送时间">{{ fmt(detail.created_at) }}</el-descriptions-item>
+          <el-descriptions-item label="创建时间">{{ fmt(detail.created_at) }}</el-descriptions-item>
           <el-descriptions-item label="状态">{{ statusLabel(detail.status) }}</el-descriptions-item>
-          <el-descriptions-item label="通知内容">{{ detail.content }}</el-descriptions-item>
+          <el-descriptions-item label="文案草稿">{{ detail.content }}</el-descriptions-item>
+          <el-descriptions-item label="重试计数">{{ detail.retry_count ?? 0 }}</el-descriptions-item>
+          <el-descriptions-item label="下次重试">{{ detail.next_retry_at ? fmt(detail.next_retry_at) : '-' }}</el-descriptions-item>
+          <el-descriptions-item label="最近错误">{{ detail.last_error || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="业务追踪标识">{{ detail.trace_id || '-' }}</el-descriptions-item>
         </el-descriptions>
       </template>
     </el-dialog>
@@ -80,7 +88,8 @@
 <script setup>
 import { inject, onMounted, ref, reactive } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { notifList, notifStats, notifResend } from '../../api'
+import { useRoute } from 'vue-router'
+import { notifList, notifStats, notifDetail, notifResend } from '../../api'
 
 const rows = ref([])
 const total = ref(0)
@@ -89,19 +98,20 @@ const stats = ref({})
 const detailOpen = ref(false)
 const detail = ref(null)
 const resendingId = ref(null)
-const emptyText = '暂时没有通知记录，订单走到关键节点时，这里会自动出现发给买家/商家的消息'
-const query = reactive({ orderNo: '', channel: '', status: '', page: 1, perPage: 10 })
+const emptyText = '暂无符合条件的通知记录'
+const dates = ref([])
+const query = reactive({ orderNo: useRoute().query.orderNo || '', channel: '', status: '', page: 1, perPage: 10 })
 const NODE_LABELS = { DELIVERED: '已签收', IN_TRANSIT: '干线运输', IMPORT_CUSTOMS: '到达分拨', EXPORT_CUSTOMS: '中转分拨', LAST_MILE: '末端派送', CUSTOMS_DELAY: '中转延误', DELIVERY_FAILED: '派送失败', LOST: '丢件', RETURNED: '退回', WAREHOUSE_OUT: '仓库出库', CREATED: '已下单' }
 const ROLE_LABELS = { ADMIN: '管理员', OPERATOR: '运营', CUSTOMER_SERVICE: '客服', MERCHANT: '商家', FINANCE: '财务', buyer: '买家', merchant: '商家' }
 const CHANNEL_LABELS = { push: 'App 推送', sms: '短信', email: '邮件', feishu: '飞书' }
 const LANG_LABELS = { zh: '中文', 'zh-CN': '中文' }
-const STATUS_LABELS = { SENT: '已送达', PENDING: '待发送', FAILED: '发送失败' }
+const STATUS_LABELS = { SENT: '消息服务已受理', DISPATCHED: '渠道已受理', PENDING: '待提交', FAILED: '发送失败', SKIPPED: '已跳过' }
 const nodeLabel = (v) => NODE_LABELS[v] || v || '-'
 const roleLabel = (v) => ROLE_LABELS[v] || v || '-'
 const channelLabel = (v) => CHANNEL_LABELS[v] || v || '-'
 const langLabel = (v) => LANG_LABELS[v] || v || '-'
 const statusLabel = (v) => STATUS_LABELS[v] || v || '-'
-const statusType = (s) => (s === 'SENT' ? 'success' : s === 'FAILED' ? 'danger' : 'info')
+const statusType = (s) => (s === 'DISPATCHED' ? 'success' : s === 'SENT' ? 'primary' : s === 'FAILED' ? 'danger' : 'info')
 const icoClass = (s) => (s === 'SENT' ? 'ok' : s === 'FAILED' ? 'bad' : 'pending')
 const fmt = (v) => (v ? String(v).slice(0, 19) : '-')
 const fmtRate = (v) => (v == null ? '0.0' : Number(v).toFixed(1))
@@ -115,7 +125,7 @@ async function loadStats() {
 async function load() {
   loading.value = true
   try {
-    const data = await notifList({ orderNo: query.orderNo, channel: query.channel, status: query.status, page: query.page, perPage: query.perPage })
+    const data = await notifList({ startDate: dates.value?.[0], endDate: dates.value?.[1], orderNo: query.orderNo, channel: query.channel, status: query.status, page: query.page, perPage: query.perPage })
     rows.value = data.rows || []
     total.value = data.count || 0
   } finally {
@@ -138,12 +148,12 @@ async function resend(row) {
 }
 
 async function openDetail(row) {
-  detail.value = row
+  detail.value = await notifDetail(row.id)
   detailOpen.value = true
 }
 
 onMounted(() => {
-  setDesc('订单关键节点自动触达买家/商家，送达失败可一键补发')
+  setDesc('模拟渠道受理后不代表买家已收到。短信使用固定模板，草稿仅供参考。')
   load(); loadStats()
 })
 </script>

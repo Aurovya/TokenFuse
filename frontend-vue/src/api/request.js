@@ -40,7 +40,7 @@ request.interceptors.response.use(
         window.location.href = home
       }
     } else {
-      ElMessage.error(err.message || '网络错误')
+      ElMessage.error(err.response?.data?.msg || err.message || '网络错误')
     }
     return Promise.reject(err)
   }

@@ -38,12 +38,13 @@ export function writeAuth(auth, remember) {
 }
 
 export function writePerms(paths) {
-  localStorage.setItem('sentinel_permissions', JSON.stringify(Array.isArray(paths) ? paths : []))
+  const store = sessionStorage.getItem('sentinel_token') ? sessionStorage : localStorage
+  store.setItem('sentinel_permissions', JSON.stringify(Array.isArray(paths) ? paths : []))
 }
 
 export function readPerms() {
   try {
-    const v = JSON.parse(localStorage.getItem('sentinel_permissions') || '[]')
+    const v = JSON.parse(readKey('sentinel_permissions') || '[]')
     return Array.isArray(v) ? v : []
   } catch (e) {
     return []

@@ -32,18 +32,25 @@ public class InternalNotifyController {
     /**
      * body: {bizId, accepted, detail}
      * <p>
-     * bizId 即 notification_record.trace_id（orderNo|node|lang|role）——
+     * bizId 对应当前 dispatch_id，历史记录使用 trace_id。
      * sms_record 本身不存这个值，所以必须由 msg-service 从任务上下文里带回来。
      */
     @PostMapping("/receipt")
     public Map<String, Object> receipt(@RequestBody Map<String, Object> req) {
         String bizId = req.get("bizId") == null ? null : String.valueOf(req.get("bizId"));
-        boolean accepted = Boolean.parseBoolean(String.valueOf(req.get("accepted")));
+        String result = String.valueOf(req.get("accepted"));
+        Map<String, Object> resp = new HashMap<>(2);
+        if (bizId == null || bizId.trim().isEmpty() ||
+                (!"true".equalsIgnoreCase(result) && !"false".equalsIgnoreCase(result))) {
+            resp.put("status", "A0001");
+            resp.put("msg", "回执缺少有效的 bizId 或 accepted");
+            return resp;
+        }
+        boolean accepted = Boolean.parseBoolean(result);
         String detail = req.get("detail") == null ? null : String.valueOf(req.get("detail"));
 
         notifyService.applyReceipt(bizId, accepted, detail);
 
-        Map<String, Object> resp = new HashMap<>(2);
         resp.put("status", "0");
         resp.put("msg", "ok");
         return resp;

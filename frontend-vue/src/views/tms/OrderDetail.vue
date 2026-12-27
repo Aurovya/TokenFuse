@@ -10,7 +10,11 @@
             <StatusTag :status="order.sla_status" class="tag" />
             <el-tag :type="reviewTag.type" size="small" class="tag">{{ reviewTag.label }}</el-tag>
           </div>
-          <div class="op-bar">
+          <div v-if="auth.actionsAllowed.includes('notification:send')" class="op-bar">
+            <el-button size="small" type="primary" :loading="notifying" @click="notifyBuyer"><el-icon><Bell /></el-icon>发送模拟短信</el-button>
+            <el-button size="small" @click="router.push({ path: '/notification/list', query: { orderNo } })">通知记录</el-button>
+          </div>
+          <div v-if="auth.actionsAllowed.includes('order:write')" class="op-bar">
             <!-- 主操作：当前状态唯一的 key action -->
             <el-button v-if="isPendingOutbound" type="primary" size="small" :loading="acting" @click="generate">
               <el-icon><Promotion /></el-icon>确认发货
@@ -44,7 +48,9 @@
       <el-descriptions :column="4" border size="small">
         <el-descriptions-item label="商家">{{ order.merchant_name }}</el-descriptions-item>
         <el-descriptions-item label="目的地">{{ countryLabel(order.destination_country) }}</el-descriptions-item>
-        <el-descriptions-item label="物流渠道">{{ channelName(order.channel_id) }}</el-descriptions-item>
+        <el-descriptions-item label="物流渠道">{{ order.channel_name || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="发货仓">{{ order.warehouse_name || '-' }}</el-descriptions-item>
+        <el-descriptions-item label="承运商">{{ order.carrier_name || '-' }}</el-descriptions-item>
         <el-descriptions-item label="收件人编号">{{ order.buyer_id }}</el-descriptions-item>
         <el-descriptions-item label="收件人语言">{{ langLabel(order.buyer_language) }}</el-descriptions-item>
         <el-descriptions-item label="收件人电话">{{ order.buyer_phone || '-' }}</el-descriptions-item>
@@ -54,10 +60,7 @@
         <el-descriptions-item label="运费">¥{{ Number(order.freight_cost).toFixed(2) }}</el-descriptions-item>
         <el-descriptions-item label="预计送达时间">{{ fmt(order.promise_eta) }}</el-descriptions-item>
         <el-descriptions-item label="运单号">
-          <router-link v-if="order.waybill_no" :to="'/tms/waybill/' + order.waybill_no" style="color: #0891b2; text-decoration: none">
-            {{ order.waybill_no }} →
-          </router-link>
-          <span v-else>-</span>
+          {{ order.waybill_no || '-' }}
         </el-descriptions-item>
       </el-descriptions>
 
@@ -71,13 +74,13 @@
 
     <!-- 节点进度条：让用户能"看见"订单走到哪一站 -->
     <el-card shadow="never" class="mb">
-      <el-alert v-if="isCanceled" type="info" :closable="false" title="订单已取消，流程终止" description="如需重新发货，请新建订单。" />
+      <el-alert v-if="isCanceled" type="info" :closable="false" title="订单已取消，流程终止"  />
       <template v-else>
         <el-steps :active="nodeIndex" :process-status="nodeProcessStatus" align-center>
           <el-step v-for="s in NODE_STEPS" :key="s.key" :title="s.label" />
         </el-steps>
         <el-alert v-if="isAnomalyNode" type="error" :closable="false" style="margin-top: 12px" title="订单当前处于异常状态"
-          :description="`${NODE_LABEL[order.current_node] || order.current_node} — 已自动生成售后工单跟进，可在「异常售后」查看。`" />
+          :description="`${NODE_LABEL[order.current_node] || order.current_node}，请核实最新物流轨迹。`" />
       </template>
     </el-card>
 
@@ -122,17 +125,17 @@
         </el-card>
 
         <el-card shadow="never" class="mb">
-          <template #header><b>业务备注</b><span class="tag">跨角色协同批注，出库后也可补充</span></template>
+          <template #header><b>业务备注</b><span class="tag">跨角色协同批注</span></template>
           <div style="display:flex;align-items:center;gap:12px">
             <span v-if="order.business_notes" style="flex:1;color:#1f2328">{{ order.business_notes }}</span>
-            <span v-else style="color:#9ca3af">暂无备注，可在「更多 → 编辑信息」中补充。</span>
-            <el-button size="small" link type="primary" @click="openEdit">编辑备注</el-button>
+            <span v-else style="color:#9ca3af">暂无备注</span>
+            <el-button v-if="auth.actionsAllowed.includes('order:write')" size="small" link type="primary" @click="openEdit">编辑备注</el-button>
           </div>
         </el-card>
       </el-tab-pane>
 
       <el-tab-pane label="物流轨迹" name="track">
-        <el-card shadow="never" class="mb">
+        <el-card v-if="warehouses.length" shadow="never" class="mb">
           <template #header>
             <b>物流地图</b><span class="tag">包裹当前位置：{{ mapCurrentLabel }}</span>
           </template>
@@ -160,7 +163,7 @@
         </el-card>
       </el-tab-pane>
 
-      <el-tab-pane label="发货记录" name="outbound">
+      <el-tab-pane v-if="auth.actionsAllowed.includes('waybill:read')" label="发货记录" name="outbound">
         <el-card shadow="never" class="mb">
           <template #header><b>发货记录</b><span class="tag">分批发货时每个批次一条运单</span></template>
           <el-table v-if="waybills.length" :data="waybills" border size="small">
@@ -188,7 +191,7 @@
         </el-card>
       </el-tab-pane>
 
-      <el-tab-pane :label="`异常售后${workorderCount ? '（' + workorderCount + '）' : ''}`" name="after">
+      <el-tab-pane v-if="auth.actionsAllowed.includes('workorder:read')" :label="`异常售后${workorderCount ? '（' + workorderCount + '）' : ''}`" name="after">
         <el-card shadow="never" class="mb">
           <template #header><b>异常记录</b><span class="tag">异常会触发诊断并生成售后工单</span></template>
           <el-table v-if="anomalyLogs.length" :data="anomalyLogs" border size="small">
@@ -226,7 +229,7 @@
         </el-card>
       </el-tab-pane>
 
-      <el-tab-pane label="操作日志" name="audit">
+      <el-tab-pane v-if="auth.actionsAllowed.includes('audit:read')" label="操作日志" name="audit">
         <el-card shadow="never" class="mb">
           <template #header><b>操作日志</b><span class="tag">全程留痕，不可篡改</span></template>
           <el-table :data="audits" border size="small">
@@ -423,12 +426,7 @@ async function loadProducts() {
   } catch { /* 图片加载失败忽略 */ }
 }
 
-onMounted(async () => {
-  warehouses.value = (await warehouseAll()) || []
-  loadChannels()
-  loadProducts()
-  await load()
-})
+onMounted(load)
 
 // 渠道 / 语言：把裸 ID 或编码转成用户看得懂的名称
 const channels = ref([])
@@ -444,7 +442,7 @@ function langLabel(l) { return l === 'zh' ? '简体中文' : (l || '-') }
 async function load() {
   order.value = await tmsOrderDetail(orderNo)
   tracks.value = (await tmsOrderTracks(orderNo)) || []
-  loadExtras()
+  if (auth.actionsAllowed.includes('order:write')) loadExtras()
 }
 
 // 加载详情页分组数据：出库记录（含分批）、操作日志、关联售后工单
@@ -515,10 +513,11 @@ function fmtWB(v) { return fmtDateTime(v) }
 async function notifyBuyer() {
   notifying.value = true
   try {
-    await notifSend({ orderNo, node: order.value?.current_node || 'WAREHOUSE_OUT', role: 'buyer', channel: 'push' })
-    ElMessage.success('已重新触发收件人通知')
-  } catch (e) {
-    ElMessage.error('通知补发失败，请检查通知链路')
+    const result = await notifSend({ orderNo, role: 'buyer', channel: 'sms' })
+    if (result.duplicate) ElMessage.info('此节点已有通知，本次未重复提交')
+    else if (result.status === 'SKIPPED') ElMessage.warning(result.reason || '通知已跳过')
+    else if (result.status === 'FAILED') ElMessage.warning('提交失败，请查看通知记录及重试状态')
+    else ElMessage.success('模拟短信已提交，可查看通知记录跟踪结果')
   } finally { notifying.value = false }
 }
 

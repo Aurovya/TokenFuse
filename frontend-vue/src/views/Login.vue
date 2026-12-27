@@ -76,7 +76,7 @@
             <template v-if="loginMode === 'password'">
               <el-input
                 v-model="form.username"
-                placeholder="请输入用户名"
+                placeholder="请输入用户名或手机号"
                 size="large"
                 autocomplete="off"
                 class="field-input"
@@ -182,10 +182,7 @@
     <!-- ================= 注册账号 ================= -->
     <el-dialog v-model="registerVisible" title="注册账号" width="420px" class="auth-dialog" destroy-on-close>
       <el-form label-position="top" class="auth-dform">
-        <el-form-item label="用户名（中文/字母，用于登录）">
-          <el-input v-model="reg.username" placeholder="如：张伟、wangfang" size="large" autocomplete="off" maxlength="32" />
-        </el-form-item>
-        <el-form-item label="手机号（用于验证码）">
+        <el-form-item label="手机号（用于登录）">
           <el-input v-model="reg.phone" placeholder="请输入手机号" size="large" autocomplete="off">
             <template #suffix>
               <span
@@ -270,7 +267,7 @@ const registerVisible = ref(false)
 const helpVisible = ref(false)
 const supportVisible = ref(false)
 const forgot = ref({ phone: '', code: '', pwd: '', pwd2: '' })
-const reg = ref({ username: '', phone: '', code: '', nickname: '', pwd: '', pwd2: '' })
+const reg = ref({ phone: '', code: '', nickname: '', pwd: '', pwd2: '' })
 const forgotCd = ref(0)
 const regCd = ref(0)
 let forgotTimer = null
@@ -280,21 +277,20 @@ const regLoading = ref(false)
 
 const faqs = [
   { q: '忘记登录密码怎么办？', a: '点击“忘记密码？”，输入注册手机号并获取验证码，即可设置新密码。' },
-  { q: '如何注册账号？', a: '点击“注册账号”，用手机号获取验证码并设置密码即可完成；填写中文用户名；手机号用于验证码校验。' },
+  { q: '如何注册账号？', a: '点击“注册账号”，用手机号获取验证码并设置密码即可完成，注册后使用手机号登录。' },
   { q: '支持哪几种登录方式？', a: '支持用户名密码登录与手机号验证码登录。勾选“记住我”可在本次登录后保持在线。' },
   { q: '登录后看不到部分菜单怎么办？', a: '菜单按账号角色展示。如确有权限需要，请联系系统管理员调整角色。' }
 ]
 
 const isPhone = (p) => /^1\d{10}$/.test(p)
 const isPwd = (p) => p && p.length >= 6 && p.length <= 64
-const isUsername = (u) => /^[\p{Script=Han}A-Za-z][\p{Script=Han}A-Za-z0-9._-]{1,31}$/u.test(String(u || '').trim())
 
 function openForgot() {
   forgot.value = { phone: form.value.phone || '', code: '', pwd: '', pwd2: '' }
   forgotVisible.value = true
 }
 function openRegister() {
-  reg.value = { username: '', phone: '', code: '', nickname: '', pwd: '', pwd2: '' }
+  reg.value = { phone: '', code: '', nickname: '', pwd: '', pwd2: '' }
   registerVisible.value = true
 }
 function openHelp() { helpVisible.value = true }
@@ -373,18 +369,16 @@ async function submitForgot() {
 }
 
 async function submitRegister() {
-  const username = reg.value.username.trim()
-  if (!isUsername(username)) return ElMessage.warning('用户名需为中文或字母开头，长度 2-32 位')
   if (!isPhone(reg.value.phone)) return ElMessage.warning('请输入正确的手机号')
   if (!reg.value.code) return ElMessage.warning('请输入验证码')
   if (!isPwd(reg.value.pwd)) return ElMessage.warning('密码至少 6 位')
   if (reg.value.pwd !== reg.value.pwd2) return ElMessage.warning('两次输入的密码不一致')
   regLoading.value = true
   try {
-    await smsRegister(reg.value.phone, reg.value.code, username, reg.value.pwd, reg.value.nickname.trim())
-    ElMessage.success('注册成功，请使用用户名密码登录')
+    const account = await smsRegister(reg.value.phone, reg.value.code, reg.value.pwd, reg.value.nickname.trim())
+    ElMessage.success('注册成功，请使用手机号和密码登录')
     registerVisible.value = false
-    form.value.username = username
+    form.value.username = account.username
     form.value.password = ''
     loginMode.value = 'password'
   } catch (e) { /* 错误已由拦截器提示 */ } finally {
@@ -395,9 +389,10 @@ async function afterAuth(data) {
   authStore.setAuth(data.token, data.username, data.role, data.nickname, remember.value, data.avatar)
   try {
     const perms = await myPermissions()
-    authStore.setPermissions((perms && perms.paths) || [])
+    authStore.setPermissions(perms.paths, perms.permissions)
   } catch (e) {
-    // 权限接口失败不阻塞登录，菜单回退硬编码角色过滤
+    authStore.logout()
+    return
   }
   ElMessage.success('登录成功')
   router.push(landingFor(data.role))

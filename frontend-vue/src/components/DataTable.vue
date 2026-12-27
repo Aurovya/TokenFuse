@@ -22,7 +22,7 @@
       </el-table-column>
     </el-table>
     <el-pagination v-if="count > pageSize" class="qt-page" background layout="total, prev, pager, next, sizes"
-      :total="count" v-model:current-page="page" :page-size="pageSize" :page-sizes="[10, 20, 50]"
+      :total="count" v-model:current-page="page" v-model:page-size="perPage" :page-sizes="[10, 20, 50]"
       @current-change="reload" @size-change="onSize" />
   </el-card>
 </template>
@@ -95,10 +95,13 @@ function columnAlign(col) {
   return 'center'
 }
 
+let requestId = 0
 async function reload() {
+  const current = ++requestId
   loading.value = true
   try {
     const r = await props.load({ page: page.value, perPage: perPage.value, ...props.query })
+    if (current !== requestId) return
     rows.value = r.rows || []
     count.value = r.count || 0
     const wm = {}
@@ -108,7 +111,7 @@ async function reload() {
     for (const k of Object.keys(widths)) if (!(k in wm)) delete widths[k]
     Object.assign(widths, wm)
   } finally {
-    loading.value = false
+    if (current === requestId) loading.value = false
   }
 }
 
@@ -125,7 +128,7 @@ function formatCell(row, col) {
   return String(v)
 }
 
-watch(() => props.query, reload, { deep: true })
+watch(() => props.query, onSize, { deep: true })
 onMounted(reload)
 function clearSelection() { selectedRows.value = [] }
 defineExpose({ reload, selectedRows, rows, clearSelection })

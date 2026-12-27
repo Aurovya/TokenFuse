@@ -90,8 +90,7 @@ public class NotificationRetryTask {
     private void reapStalePending() {
         int reaped = notificationDao.reapStalePending(stalePendingMinutes, batchSize);
         if (reaped > 0) {
-            log.warn("[NotifyRetry] 回收 {} 条卡住的 PENDING（超过 {} 分钟未完成投递），转入重投",
-                    reaped, stalePendingMinutes);
+            log.warn("[NotifyRetry] 回收 {} 条首次投递超时或重试租约到期的 PENDING，转入重投", reaped);
         }
     }
 
@@ -103,15 +102,10 @@ public class NotificationRetryTask {
         int claimed = 0;
         for (Map<String, Object> row : rows) {
             long id = ((Number) row.get("id")).longValue();
-            // 多实例下必须**先原子认领再投递**：本方法是「先查后投」，
-            // 两个实例会捞到同一批记录各投一次，买家收到重复短信。
-            // 认领做成单条 UPDATE，只有一个实例能成功，其余跳过。
-            if (!notificationDao.claimForRetry(id, maxAttempts, claimLeaseSeconds)) {
-                continue;
-            }
-            claimed++;
             try {
-                notifyService.retryOne(row);
+                if (notifyService.retryOne(row, claimLeaseSeconds)) {
+                    claimed++;
+                }
             } catch (Exception e) {
                 // 单条重投失败不能影响同批其他记录
                 log.error("[NotifyRetry] 重投异常 id={}", id, e);

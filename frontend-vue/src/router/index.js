@@ -1,16 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { MENU, rolesForPath, pathAllowed, landingFor } from '../utils/menu'
+import { landingFor } from '../utils/menu'
 import { readKey, readPerms } from '../utils/authStorage'
 
-// 菜单叶子路径集合（详情页等非菜单路由不受菜单权限拦截）
-const MENU_LEAF_PATHS = new Set()
-for (const g of MENU) {
-  if (g.children) {
-    for (const c of g.children) {
-      MENU_LEAF_PATHS.add(c.index)
-    }
-  }
-}
+const livePaths = new Set(['/dashboard', '/tms/order', '/logistics/track', '/notification/list'])
 
 const routes = [
   {
@@ -87,30 +79,10 @@ router.beforeEach((to, from, next) => {
     next('/login')
     return
   }
-  if (to.path === '/login' && token) {
-    next(home)
-    return
-  }
-  // 该角色的落地首页恒放行：作为登录/越权后的兜底落地页，避免“跳回自身”的无限循环
-  if (to.path === home) {
-    next()
-    return
-  }
-  // 动态菜单权限：已加载权限时按权限拦截；未加载/未配置回退硬编码角色过滤
-  const perms = readPerms()
-  if (perms.length) {
-    if (MENU_LEAF_PATHS.has(to.path) && !pathAllowed(to.path, perms)) {
-      next(home)
-      return
-    }
-  } else {
-    const role = readKey('sentinel_role')
-    const roles = rolesForPath(to.path)
-    if (roles && role && !roles.includes(role)) {
-      next(home)
-      return
-    }
-  }
+  if (to.path === '/login') return next(token && home !== '/login' ? home : undefined)
+  if (home === '/login') return next('/login')
+  const path = to.name === 'TmsOrderDetail' ? '/tms/order' : to.path
+  if (path !== home && (!livePaths.has(path) || !readPerms().includes(path))) return next(home)
   next()
 })
 

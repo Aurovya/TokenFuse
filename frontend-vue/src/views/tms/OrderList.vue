@@ -14,16 +14,16 @@
         <span class="b-item">已签收 <b>{{ orderStat.delivered }}</b> 单</span>
       </div>
       <div v-if="orderStat.pending" class="b-warn">
-        有 <b>{{ orderStat.pending }}</b> 单在等你审核，审核通过后就能安排发货。
+        有 <b>{{ orderStat.pending }}</b> 单待审核。
       </div>
       <div v-else-if="orderStat.toShip" class="b-warn ok">
-        有 <b>{{ orderStat.toShip }}</b> 单已通过审核、可以发货了，勾选后点「批量发货」即可。
+        有 <b>{{ orderStat.toShip }}</b> 单已通过审核，等待发货。
       </div>
       <div v-else class="b-warn ok">最近没有待处理的单，订单流转顺畅，辛苦啦。</div>
     </div>
 
-    <DataTable ref="dt" title="订单" empty-text="还没有订单。点击『新建订单』创建第一单，或『批量导入』快速建档。"
-      :columns="columns" :load="tmsOrderList" :query="query" selectable :action-width="300">
+    <DataTable ref="dt" title="订单" empty-text="暂无符合条件的订单"
+      :columns="columns" :load="tmsOrderList" :query="query" :selectable="canCreate" :action-width="100">
       <!-- 筛选区：条件 + 查询/重置 -->
       <template #query="{ reload }">
         <div class="filter-bar">
@@ -46,8 +46,14 @@
             </el-select>
           </div>
           <div class="f-item">
-            <span class="f-label">订单号</span>
-            <el-input v-model="query.keyword" placeholder="输入订单号" clearable style="width: 140px" @keyup.enter="reload" />
+            <span class="f-label">时效</span>
+            <el-select v-model="query.slaStatus" placeholder="全部时效" clearable style="width: 120px">
+              <el-option v-for="(label, value) in slaLabels" :key="value" :label="label" :value="value" />
+            </el-select>
+          </div>
+          <div class="f-item">
+            <span class="f-label">搜索</span>
+            <el-input v-model="query.keyword" placeholder="订单号或商家" clearable style="width: 140px" @keyup.enter="reload" />
           </div>
           <div class="f-item">
             <span class="f-label">创建时间</span>
@@ -91,7 +97,7 @@
       <template #cell-freight_cost="{ row }"><span class="cell-freight">¥{{ Number(row.freight_cost || 0).toFixed(2) }}</span></template>
       <template #actions="{ row }">
         <!-- 待发货：整单发货 / 分批发货 / 更多 -->
-        <template v-if="row.current_node === 'CREATED' && !row.waybill_no">
+        <template v-if="canCreate && row.current_node === 'CREATED' && !row.waybill_no">
           <el-button v-if="canOps" size="small" type="success" :loading="genLoading === row.order_no" @click="outbound(row)"><el-icon><Promotion /></el-icon>整单发货</el-button>
           <el-button v-if="canOps" size="small" type="warning" @click="openPartial(row)"><el-icon><Van /></el-icon>分批发货</el-button>
           <el-dropdown @command="(c) => rowMore(row, c)">
@@ -107,14 +113,14 @@
         </template>
         <!-- 运输中 / 终态：打印发货单 / 详情 -->
         <template v-else>
-          <el-button v-if="row.waybill_no" size="small" :loading="printing === row.order_no" @click="printOne(row)"><el-icon><Printer /></el-icon>打印发货单</el-button>
+          <el-button v-if="canCreate && row.waybill_no" size="small" :loading="printing === row.order_no" @click="printOne(row)"><el-icon><Printer /></el-icon>打印发货单</el-button>
           <el-button size="small" link type="primary" @click="goDetail(row)">详情</el-button>
         </template>
       </template>
     </DataTable>
 
     <!-- 批量操作栏：贴近表格，勾选后在这里操作 -->
-    <div class="batch-bar">
+    <div v-if="canCreate" class="batch-bar">
       <span class="bb-tip">勾选订单后可批量操作：</span>
       <el-button @click="exportCsv"><el-icon><Download /></el-icon>导出</el-button>
       <el-button @click="openImport"><el-icon><Upload /></el-icon>批量导入</el-button>
@@ -243,7 +249,7 @@ import { useAuthStore } from '../../store/auth'
 import { fmtDateTime } from '../../utils/format'
 import { countryLabel } from '../../utils/country'
 import { productImage } from '../../utils/productImage'
-import { tmsOrderList, tmsOrderDetail, waybillGenerate, waybillList, waybillDetail,
+import { orderOptions, tmsOverview, tmsOrderList, tmsOrderDetail, waybillGenerate, waybillList, waybillDetail,
   tmsChannelAll, logisticsNodes, merchantAll,
   tmsCancelOrder, tmsUpdateOrder, notifSend, tmsOrderCreate, productByMerchant, productList } from '../../api'
 
@@ -261,10 +267,11 @@ const skuNameMap = ref({})
 
 // ---------- 角色权限（按钮级） ----------
 const canOps = computed(() => ['ADMIN', 'OPERATOR'].includes(auth.role))
-const canCreate = computed(() => ['ADMIN', 'OPERATOR', 'MERCHANT'].includes(auth.role))
+const canCreate = computed(() => auth.actionsAllowed.includes('order:write'))
+const slaLabels = { NORMAL: '正常', RISK: '时效预警', BREACHED: '已违约', NA: '未评估' }
 
 // ---------- 筛选记忆（localStorage，用户条件持久化） ----------
-const QKEY = 'sentinel_tms_order_query'
+const QKEY = 'sentinel_tms_order_query:' + auth.username
 function loadSavedQuery() {
   try { return JSON.parse(localStorage.getItem(QKEY) || 'null') } catch { return null }
 }
@@ -272,7 +279,7 @@ function persistQuery() {
   try { localStorage.setItem(QKEY, JSON.stringify({ ...query, dateRange: dateRange.value })) } catch { /* 忽略 */ }
 }
 
-const saved = loadSavedQuery()
+const saved = Object.keys(route.query).length ? null : loadSavedQuery()
 const query = reactive({
   merchantId: route.query.merchantId ? Number(route.query.merchantId) : (saved?.merchantId || null),
   channelId: route.query.channelId ? Number(route.query.channelId) : (saved?.channelId || null),
@@ -358,9 +365,12 @@ const columns = [
 const setDesc = inject('setPageDesc')
 
 onMounted(async () => {
-  setDesc('审核通过后的订单；可整单 / 分批发货、取消、合并、打印发货单')
-  channels.value = (await tmsChannelAll()) || []
-  nodes.value = (await logisticsNodes()) || []
+  setDesc('按商家、渠道、节点和时效查询订单，查看物流轨迹')
+  if (['ADMIN', 'OPERATOR', 'FINANCE'].includes(auth.role)) loadOrderStat()
+  const options = await orderOptions()
+  channels.value = options.channels
+  merchants.value = options.merchants
+  nodes.value = [...options.nodes, { codeEn: 'SHIPPED', description: '全部在途' }]
   // 已取消 / 异常 节点补入筛选项（StatusTag 已中文映射，避免下拉显示英文码）
   if (!nodes.value.some((n) => n.codeEn === 'CANCELED')) {
     nodes.value = [...nodes.value, { codeEn: 'CANCELED', description: '已取消' }]
@@ -368,30 +378,13 @@ onMounted(async () => {
   if (!nodes.value.some((n) => n.codeEn === 'ANOMALY')) {
     nodes.value = [...nodes.value, { codeEn: 'ANOMALY', description: '异常' }]
   }
-  merchants.value = (await merchantAll()) || []
-  loadProductsImg()
-  loadOrderStat()
 })
 
 // ---------- 订单总览（温馨横幅，参考运单总览） ----------
 const orderStat = ref(null)
 
 async function loadOrderStat() {
-  try {
-    const r = await tmsOrderList({ page: 1, perPage: 500 })
-    const rows = r.rows || []
-    const ANOMALY = ['CUSTOMS_DELAY', 'DELIVERY_FAILED', 'LOST', 'RETURNED']
-    let pending = 0, toShip = 0, inTransit = 0, delivered = 0
-    for (const o of rows) {
-      const node = o.current_node
-      if (node === 'DELIVERED') delivered++
-      else if (ANOMALY.includes(node) || node === 'CANCELED') { /* 异常/已取消不进横幅统计 */ }
-      else if (!o.waybill_no && String(o.review_status) === 'PENDING') pending++
-      else if (!o.waybill_no) toShip++
-      else inTransit++
-    }
-    orderStat.value = { pending, toShip, inTransit, delivered }
-  } catch { orderStat.value = null }
+  try { orderStat.value = await tmsOverview() } catch { orderStat.value = null }
 }
 
 // 商品图：SKU → 图片映射（列表第一件商品缩略图）
@@ -732,7 +725,7 @@ async function runImport(text) {
 }
 
 // ---------- 详情 ----------
-function goDetail(row) { router.push(`/tms/order/${row.order_no}`) }
+function goDetail(row) { router.push(`/tms/order/${encodeURIComponent(row.order_no)}`) }
 
 function safeJson(v) {
   if (!v) return []

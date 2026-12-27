@@ -12,10 +12,10 @@ const ALL = [ROLES.ADMIN, ROLES.OPERATOR, ROLES.CUSTOMER_SERVICE, ROLES.MERCHANT
 // 登录成功/越权后的落地首页：按角色选择，避免把 MERCHANT/客服送到 ADMIN 专属的运营总览
 export function landingFor(role = '') {
   const r = String(role || '').toUpperCase()
-  if (r === ROLES.MERCHANT) return '/tms/seller-dashboard'
-  if (r === ROLES.CUSTOMER_SERVICE) return '/workbench'
+  if (r === ROLES.MERCHANT) return '/tms/order'
+  if (r === ROLES.CUSTOMER_SERVICE) return '/logistics/track'
   if ([ROLES.ADMIN, ROLES.OPERATOR, ROLES.FINANCE].includes(r)) return '/dashboard'
-  return '/workbench' // 未知/空角色 → 全角色可见的今日待办
+  return '/login'
 }
 
 // 菜单定义：index 与路由 path 一一对应；roles 决定可见性与路由守卫

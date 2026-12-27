@@ -16,7 +16,8 @@ export const useAuthStore = defineStore('auth', {
     role: readKey('sentinel_role') || '',
     nickname: readKey('sentinel_nickname') || '',
     avatar: readKey('sentinel_avatar') || '',
-    permissions: readPerms()
+    permissions: readPerms(),
+    actionsAllowed: []
   }),
   actions: {
     // remember=true 持久到 localStorage（跨会话）；false 仅 sessionStorage（关浏览器即退出）
@@ -45,7 +46,8 @@ export const useAuthStore = defineStore('auth', {
       this.avatar = avatar || ''
       persistProfile(this)
     },
-    setPermissions(paths) {
+    setPermissions(paths, actions) {
+      this.actionsAllowed = Array.isArray(actions) ? actions : []
       this.permissions = Array.isArray(paths) ? paths : []
       writePerms(this.permissions)
     },
@@ -56,6 +58,7 @@ export const useAuthStore = defineStore('auth', {
       this.nickname = ''
       this.avatar = ''
       this.permissions = []
+      this.actionsAllowed = []
       clearAuth()
     }
   }

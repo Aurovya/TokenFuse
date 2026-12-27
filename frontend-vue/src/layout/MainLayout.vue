@@ -30,7 +30,7 @@
               <div class="search-wrap">
                 <el-input
                   v-model="searchKw"
-                  placeholder="搜索订单 / 运单 / 商家"
+                  placeholder="搜索订单号或商家名称"
                   clearable
                   style="width: 300px"
                   @input="onSearchInput"
@@ -68,7 +68,7 @@
               </template>
             </div>
           </el-popover>
-          <el-popover placement="bottom-end" :width="360" trigger="click" :teleported="false" @show="loadNotifs">
+          <el-popover v-if="authStore.actionsAllowed.includes('notification:read')" placement="bottom-end" :width="360" trigger="click" :teleported="false" @show="loadNotifs">
             <template #reference>
               <el-badge :value="notifUnread" :hidden="!notifUnread" :max="99" class="notif-badge">
                 <button class="notif-bell" type="button">
@@ -97,10 +97,10 @@
                     <span class="notif-item-title">{{ notifTitle(n) }}</span>
                     <span class="notif-item-time">{{ timeFor(n.created_at) }}</span>
                   </div>
-                  <div class="notif-item-content">{{ n.content || n.order_no }}</div>
+                  <div class="notif-item-content">{{ n.content ? '草稿 · ' + n.content : n.order_no }}</div>
                   <div class="notif-item-meta">
                     <el-tag size="small" effect="plain">{{ nodeLabel(n.node) }}</el-tag>
-                    <el-tag size="small" effect="light" :type="statusType(n.status)">{{ n.status }}</el-tag>
+                    <el-tag size="small" effect="light" :type="statusType(n.status)">{{ notifStatus(n.status) }}</el-tag>
                   </div>
                 </div>
               </div>
@@ -123,8 +123,7 @@
                     <el-tag size="small" effect="light" class="user-panel-role">{{ roleLabel }}</el-tag>
                   </div>
                 </div>
-                <div class="user-panel-divider"></div>
-                <el-upload
+                <el-upload v-if="authStore.actionsAllowed.includes('avatar:write')"
                   :auto-upload="false"
                   :show-file-list="false"
                   accept="image/jpeg,image/png,image/gif,image/webp"
@@ -163,10 +162,7 @@
       </div>
 
       <el-main class="main">
-        <keep-alive v-if="!hideStats">
-          <ModuleStats :module="activeModule" :key="activeModule?.index" />
-        </keep-alive>
-        <router-view />
+        <router-view :key="route.path" />
       </el-main>
     </el-container>
   </el-container>
@@ -178,9 +174,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '../store/auth'
 import { logout, globalSearch, notifList, myPermissions, me, updateAvatar } from '../api'
-import { MENU, ROLES, visibleMenu, filterMenuByPaths, moduleOfPath } from '../utils/menu'
+import { MENU, ROLES, filterMenuByPaths, moduleOfPath } from '../utils/menu'
 import LogoMark from '../components/LogoMark.vue'
-import ModuleStats from '../components/ModuleStats.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -202,12 +197,12 @@ function onSearchInput() {
   clearTimeout(searchTimer)
   searchTimer = setTimeout(doSearch, 300)
 }
-function goOrder(o) { searchOpen.value = false; router.push(`/tms/order/${o.order_no}`) }
+function goOrder(o) { searchOpen.value = false; router.push(`/tms/order/${encodeURIComponent(o.order_no)}`) }
 function goWaybill(w) { searchOpen.value = false; router.push(`/tms/waybill/${w.waybill_no}`) }
 function goMerchant(m) { searchOpen.value = false; router.push(`/tms/merchant`) }
 
 // 站内通知中心
-const READ_KEY = 'sentinel_read_notifs'
+const READ_KEY = 'sentinel_read_notifs:' + authStore.username
 const notifs = ref([])
 const notifUnread = ref(0)
 let notifTimer = null
@@ -218,6 +213,7 @@ function readSet() {
 function saveReadSet(s) { localStorage.setItem(READ_KEY, JSON.stringify([...s])) }
 
 async function loadNotifs() {
+  if (!authStore.actionsAllowed.includes('notification:read')) return
   try {
     const data = await notifList({ page: 1, perPage: 15 })
     notifs.value = data.rows || []
@@ -240,8 +236,8 @@ function markAllRead() {
 }
 function openNotif(n) {
   markRead(n)
-  if (n.order_no) router.push(`/tms/order/${n.order_no}`)
-  else if (n.trace_id) router.push({ path: '/agent/trace', query: { traceId: n.trace_id } })
+  if (n.order_no) router.push(`/tms/order/${encodeURIComponent(n.order_no)}`)
+  else router.push('/notification/list')
 }
 function notifTitle(n) {
   const map = { DELIVERED: '包裹已签收', CUSTOMS_DELAY: '中转延误提醒', DELIVERY_FAILED: '派送失败', LOST: '包裹丢失', RETURNED: '包裹退回' }
@@ -255,7 +251,10 @@ function nodeLabel(node) {
     CUSTOMS_DELAY: '中转延误', DELIVERY_FAILED: '派送失败', LOST: '丢件', RETURNED: '退回'
   }[node] || node
 }
-function statusType(s) { return { SENT: 'success', FAILED: 'danger', PENDING: 'warning' }[s] || 'info' }
+function notifStatus(s) {
+  return { SENT: '消息服务已受理', DISPATCHED: '渠道已受理', PENDING: '待提交', FAILED: '发送失败', SKIPPED: '已跳过' }[s] || s
+}
+function statusType(s) { return { SENT: 'primary', DISPATCHED: 'success', FAILED: 'danger', PENDING: 'warning' }[s] || 'info' }
 
 watch(() => route.path, () => { loadNotifs() })
 async function onAvatarChange(uploadFile) {
@@ -289,25 +288,26 @@ async function syncProfile() {
 }
 onMounted(async () => {
   syncProfile()
-  loadNotifs()
-  notifTimer = setInterval(loadNotifs, 60000)
-  if (!authStore.permissions.length) {
+  if (!authStore.actionsAllowed.length) {
     try {
       const perms = await myPermissions()
-      if (perms && perms.paths) authStore.setPermissions(perms.paths)
+      authStore.setPermissions(perms.paths, perms.permissions)
     } catch (e) {
-      // 回退硬编码角色过滤
+      authStore.logout()
+      router.replace('/login')
+      return
     }
+  }
+  if (authStore.actionsAllowed.includes('notification:read')) {
+    loadNotifs()
+    notifTimer = setInterval(loadNotifs, 60000)
   }
 })
 onBeforeUnmount(() => { if (notifTimer) clearInterval(notifTimer) })
 
 // 数据驱动菜单
-const menus = computed(() =>
-  authStore.permissions.length
-    ? filterMenuByPaths(MENU, authStore.permissions)
-    : visibleMenu(authStore.role || ROLES.ADMIN)
-)
+const menus = computed(() => filterMenuByPaths(MENU, authStore.permissions)
+  .map(m => ({ ...m, landing: m.children[0].index })))
 
 // 布局：侧边栏只放一级模块；子功能上移顶栏，与搜索框同一行
 const modules = computed(() => menus.value.map(({ children, ...m }) => m))
@@ -390,9 +390,6 @@ watch(() => route.path, () => { pageDesc.value = ''; pageActions.value = [] }, {
 // 专注表单页隐藏子导航（仅新建订单）
 const HIDE_NAV_PATHS = ['/tms/fulfillment', '/tms/master', '/tms/master-home']
 const hideViewNav = computed(() => HIDE_NAV_PATHS.some((p) => route.path.startsWith(p)))
-// 统计卡概览仅在订单管理页展示；新建/审核/合并不展示
-const HIDE_STATS_PATHS = ['/tms/fulfillment', '/tms/order-review', '/tms/order-merge']
-const hideStats = computed(() => HIDE_STATS_PATHS.some((p) => route.path.startsWith(p)))
 
 async function handleLogout() {
   await ElMessageBox.confirm('确认退出登录？', '提示', { type: 'warning' })

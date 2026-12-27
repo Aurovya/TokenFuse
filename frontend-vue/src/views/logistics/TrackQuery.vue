@@ -5,7 +5,7 @@
       <template #header>
         <div class="side-head">
           <b>可跟踪对象</b>
-          <span class="side-sub">{{ shippedList.length }} 单已发出</span>
+          <span class="side-sub">{{ count }} 单已发出</span>
         </div>
       </template>
       <el-input v-model="kw" placeholder="按订单号 / 商家筛选" clearable size="small" class="side-filter" />
@@ -17,6 +17,8 @@
         </div>
         <el-empty v-if="!filtered.length && !listLoading" description="暂无在途订单" :image-size="60" />
       </div>
+      <el-pagination v-if="count > 20" small layout="prev, pager, next" :pager-count="5" :total="count"
+        :page-size="20" v-model:current-page="page" @current-change="loadList" />
     </el-card>
 
     <!-- 右：物流轨迹 -->
@@ -60,7 +62,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import StatusTag from '../../components/StatusTag.vue'
 import { track, tmsOrderList } from '../../api'
@@ -69,29 +71,18 @@ import { countryLabel } from '../../utils/country'
 const route = useRoute()
 const orderNo = ref(route.query.orderNo || '')
 const tracks = ref([])
-const all = ref([])
+const filtered = ref([])
 const listLoading = ref(false)
 const kw = ref('')
 
-// 已发出（有运单）的订单即为可跟踪对象，去重并保持顺序
-const shippedList = computed(() => {
-  const seen = new Set()
-  const out = []
-  for (const o of all.value) {
-    if (!o.waybill_no || o.current_node === 'CANCELED') continue
-    if (seen.has(o.order_no)) continue
-    seen.add(o.order_no)
-    out.push(o)
-  }
-  return out
-})
-
-const filtered = computed(() => {
-  const k = (kw.value || '').trim().toLowerCase()
-  if (!k) return shippedList.value
-  return shippedList.value.filter((o) =>
-    o.order_no.toLowerCase().includes(k) || (o.merchant_name || '').toLowerCase().includes(k)
-  )
+const page = ref(1)
+const count = ref(0)
+watch(kw, (_, __, cleanup) => {
+  const timer = setTimeout(() => {
+    page.value = 1
+    loadList()
+  }, 300)
+  cleanup(() => clearTimeout(timer))
 })
 
 onMounted(async () => {
@@ -99,12 +90,16 @@ onMounted(async () => {
   if (orderNo.value) load()
 })
 
+let listRequest = 0
 async function loadList() {
+  const current = ++listRequest
   listLoading.value = true
   try {
-    const r = await tmsOrderList({ page: 1, perPage: 500 })
-    all.value = r.rows || []
-  } finally { listLoading.value = false }
+    const r = await tmsOrderList({ page: page.value, perPage: 20, keyword: kw.value.trim(), hasWaybill: true })
+    if (current !== listRequest) return
+    filtered.value = r.rows
+    count.value = r.count
+  } finally { if (current === listRequest) listLoading.value = false }
 }
 
 function pick(o) {
@@ -119,7 +114,10 @@ watch(orderNo, (v) => {
 
 async function load() {
   if (!orderNo.value) { tracks.value = []; return }
-  tracks.value = (await track(orderNo.value)) || []
+  const selected = orderNo.value
+  tracks.value = []
+  const records = await track(selected)
+  if (orderNo.value === selected) tracks.value = records
 }
 
 function formatTime(t) {
