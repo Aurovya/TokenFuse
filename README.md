@@ -1,145 +1,90 @@
 # Sentinel
 
-**Sentinel helps logistics teams notify buyers about shipment delays and track whether the SMS provider accepted each message.**
+**Sentinel 是一个面向 AI 业务的成本止损与异常值班平台。**
 
-[![Java](https://img.shields.io/badge/Java-17%20%2F%2021-ED8B00?logo=openjdk&logoColor=white)](https://openjdk.org/)
-[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.7-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
-[![Spring Cloud](https://img.shields.io/badge/Spring%20Cloud-2021-6DB33F)](https://spring.io/projects/spring-cloud)
-[![Kafka](https://img.shields.io/badge/Kafka-2.6-231F20?logo=apachekafka)](https://kafka.apache.org/)
-[![Redis](https://img.shields.io/badge/Redis-6-DC382D?logo=redis&logoColor=white)](https://redis.io/)
+它帮助已经将大模型（DeepSeek、通义千问、OpenAI 等）接入线上产品的团队和独立开发者，**管住 AI 不乱烧钱、算清每条业务线的成本账、并在 AI 偷偷出错或异常暴走时第一时间叫醒对的人处理。**
 
-Follow a single order through a Spring Cloud gateway and four services. The local demo lets you sign in, query orders, generate a notification draft and send a templated SMS to a simulated provider. You can run it without a model API key.
+---
 
-[Architecture](#architecture) · [Quick start](#quick-start) · [Try the API](#try-the-api) · [Tests and local development](#tests-and-local-development)
+## 为什么需要 Sentinel？
 
-## Architecture
+当团队从本地 Demo 走向真实线上业务后，往往会遇到 3 个模型官方后台和普通中转工具解决不了的现实问题：
 
-The [Vue console](frontend-vue/) sends `/api/` requests through [Nginx](frontend-vue/nginx.conf). API clients can call the gateway directly. Both paths use the same [gateway routes](gateway/src/main/resources/application.yml).
+1. **预算只能整号“一刀切”，单点失控拖垮全公司业务**
+   大多数团队只用一个官方模型账号，同时供「官网免费试用」「VIP 付费功能」「内部测试环境」使用。官方后台通常只支持按整号设月总限额——一旦测试脚本死循环或免费版被恶意刷爆，要么一夜烧光几千块，要么触发总限额把**全公司正常付费用户一起断服**。
+2. **钱花在哪里是笔糊涂账，抓不出“亏钱大户”**
+   多个功能和成百上千终端用户共用同一个模型接口，月底只拿到一张总账单。团队根本不知道哪个功能在倒贴钱、哪少数重度用户或脚本党把利润吃光了，也就没法精准限流或调整定价。
+3. **AI“静默翻车”没人察觉，半夜出事无人接手**
+   传统监控只看接口通不通，但 AI 经常出现表面正常、实际吐出空白、返回损坏 JSON 或卡顿 30 秒的“静默故障”。而半夜发生限流、欠费或突发烧钱时，要么根本没人收到通知，要么工作群瞬间被几百条报错刷屏直接被无视，没人确认“谁接手了、修好了没”。
 
-```mermaid
-flowchart TD
-    UI["Vue + Nginx · 5175"] --> GW["Gateway · 8080"]
-    API["API client"] --> GW
-    GW -->|Login and sessions| Auth["auth-service"]
-    GW -->|Orders and notifications| Logistics["logistics-service"]
-    Auth -->|Verification SMS| Msg["msg-service"]
-    Logistics -->|Request draft| Agent["agent-service"]
-    Logistics -->|Submit SMS| Msg
-    Msg -->|Publish task| Kafka[("Kafka")]
-    Kafka -->|Consume task| Handler["SMS handler in msg-service"]
-    Handler -->|Send| Stub["SMS stub"]
-    Handler -. Report channel result .-> Logistics
-```
+---
 
-[**Nacos**](infra/nacos/README.md) resolves service names and supplies optional configuration overrides. The gateway uses Spring Cloud LoadBalancer and route-level circuit breakers. Services call each other over HTTP with OpenFeign. Kafka separates message submission from channel processing inside `msg-service`.
+## Sentinel 具体能做什么？
 
-| Component | Port | MySQL database | Responsibility |
-|---|---:|---|---|
-| [gateway](gateway/) | 8080 | — | Check bearer tokens against Redis, sign user identity headers and route requests |
-| [auth-service](services/auth-service/) | 8081 | `sentinel_auth` | Manage users, roles, Redis sessions and verification codes |
-| [msg-service](services/msg-service/) | 8082 | `sentinel_msg` | Render SMS templates, deduplicate messages in Redis, dispatch and report results |
-| [logistics-service](services/logistics-service/) | 8083 | `sentinel_logistics` | Scope order queries, coordinate notifications and retry failed submissions |
-| [agent-service](services/agent-service/) | 8084 | `sentinel_agent` | Prepare notification drafts and record how each draft was produced |
+Sentinel 不做大而全的模型聚合面板，也不做花哨的聊天工具，而是把精力集中在 **3 件实实在在的事**：
 
-Each business service has its own MySQL 8 instance and Flyway migrations under `src/main/resources/db/migration`. For example, the [order query](services/logistics-service/src/main/java/com/aroura/logistics/service/OrderQueryService.java) filters merchant orders using a local `merchant.owner_username` column, avoiding a join against the auth database.
+### 1. 业务线分账、精准止损与柔性降级
+- 录入一次官方模型凭证，按业务拆分为多条**业务线子凭证**（如免费线、VIP 线、测试线），各自独立算账。
+- 每条业务线可单独配置两道红线：**日预算上限**，以及防范死循环/刷量的 **5 分钟突发增速红线**与**单用户频控**。
+- 触发红线后不必粗暴断服，可按业务重要性选择：**直接熔断止损**（适合免费版/测试版），或**自动降级到更便宜的模型继续服务**（适合付费业务），并自动统计系统帮团队拦下的异常损失金额。
 
-### What happens to one notification?
+### 2. 抓出“静默翻车”并合并成单一事故单
+- 记录每笔调用的实际 Token、折算成本、响应耗时、状态码，以及是否出现**空输出、拒答、JSON 格式损坏**等明确异常。
+- 识别高消耗异常终端用户（“羊毛党雷达”），支持针对单个刷量用户精准限制，不误伤正常客户。
+- 短时间内冒出的几十上百条同类报错，自动去重合并为 **1 张事故单**，附带清晰的中文异常摘要，彻底杜绝告警刷屏。
 
-An operator triggers the demo with `POST /api/logistics/notify/send`. The [business overview](docs/BUSINESS.md) also describes automatic detection and work orders. The [logistics application](services/logistics-service/src/main/java/com/aroura/logistics/LogisticsApplication.java) excludes the domain library's [scheduled anomaly scan](sentinel-logistics/src/main/java/com/aroura/sentinel/logistics/task/AnomalyScanTask.java), so a stalled parcel alone will not trigger this flow.
+### 3. 值班叫醒与超时升级闭环
+- 事故单产生后，第一时间通过钉钉、企业微信或邮件通知当前负责人。
+- 负责人在控制台点击**「我已接手」**即停止催办；若超过设定时间（如 10 分钟）无人认领，自动升级通知备用负责人或主管，直到问题被真正接手并标记**「已恢复」**，全程留存可追溯的事故与成本记录。
 
-1. **Check for a duplicate.** [Logistics](services/logistics-service/src/main/java/com/aroura/logistics/service/LogisticsNotifyService.java) checks the order number, shipment node and recipient role. By default, a matching `PENDING`, `SENT` or `DISPATCHED` record in the past 24 hours suppresses a new request.
-2. **Prepare the draft.** [ContentGenAgent](sentinel-agent/src/main/java/com/aroura/sentinel/agent/agent/ContentGenAgent.java) looks for a template by node and language, then tries Qwen via LangChain4j. A model error produces fallback text and a `degraded` log entry. If the agent service itself is unreachable, logistics supplies its own text.
-3. **Submit the SMS.** Logistics saves the draft and a unique dispatch ID in `notification_record` as `PENDING`. The [messaging adapter](services/logistics-service/src/main/java/com/aroura/logistics/client/MsgNotificationSender.java) calls `POST /send` with template **3**, the `orderNo` variable and the dispatch ID. Submission acceptance moves a pending record to `SENT`.
-4. **Process the receipt.** A Kafka consumer runs the SMS handler against the local stub. The [receipt listener](services/msg-service/src/main/java/com/aroura/msg/receipt/ReceiptEventListener.java) calls `POST /internal/notify/receipt` asynchronously. A matching positive receipt moves `PENDING` or `SENT` to `DISPATCHED`. This confirms channel acceptance only. A failed callback can leave the record at `SENT`.
+---
 
-The [retry task](services/logistics-service/src/main/java/com/aroura/logistics/task/NotificationRetryTask.java) recovers initial submissions after 10 minutes and claimed retries after their 60-second lease expires. Each retry gets a fresh dispatch ID. Eligible failures use exponential backoff with a default limit of five counted failures. Missing recipients and disabled dispatch produce a terminal `SKIPPED` record.
+## 一个典型的使用场景
 
-## Quick start
+假设一个 10 人团队的产品里有 3 处用到了 AI：
 
-Use **JDK 21** (the [CI](.github/workflows/ci.yml) build JDK), Maven, Docker with Compose v2, Bash and curl. The application images run on Java 17. Docker builds the Vue app as part of the stack.
+1. **提前画好红线**：给「免费试用」设日预算 50 元（超限硬停），给「VIP 客服」设日预算 500 元（超限自动切便宜模型并告警），给「测试环境」设日预算 20 元（防死循环）。
+2. **凌晨突发异常**：有人写脚本狂刷「免费试用」，15 分钟吃光 50 元额度，Sentinel **只切断免费线**，把损失锁死在 50 元内，VIP 付费客户全程不受影响；与此同时，若「VIP 客服」出现上游连续超时或 10 分钟消耗暴涨 5 倍，系统自动将上百条报错合并为 1 张事故单。
+3. **精准叫醒闭环**：事故单推给今晚的值班研发；如果 10 分钟没人点接手，自动升级通知技术主管，直至接手排查并标记恢复。
+4. **早上看清账本**：第二天早上，负责人打开控制台就能看清昨天各业务线的真实花费、系统拦下了多少异常烧钱、哪个用户消耗最高，以及昨晚故障的完整处理经过。
 
-From the repository root, create the local Compose environment if it does not already exist, then start the stack. The [sample credentials](infra/docker/.env.example) are for local use only.
+---
+
+## 产品边界（聚焦克制）
+
+- **聚焦主流标准接口**：围绕标准 OpenAI 兼容对话接口构建，直接覆盖 DeepSeek、通义千问、Kimi、智谱、OpenAI 等国内外主流模型，不做臃肿的私有协议堆砌。
+- **核心围绕 3 个工作台页面**：
+  1. **止损总览**：查看当日总花费、已拦截止损金额、活跃事故数、业务线预算水位与高消耗用户排行；
+  2. **业务线与红线**：管理业务线凭证、日预算、突发增速红线、降级模型策略与通知接收地址；
+  3. **事故与调用明细**：查看合并后的事故单（认领 / 恢复）、查询单笔异常调用记录与告警送达结果。
+
+---
+
+## 当前项目状态与仓库说明
+
+> **演进说明**：本项目已完成底层多服务通信、鉴权隔离、异步队列削峰、防重静默、租约重试与异步回执等基础设施底座，目前正处于**业务重构阶段**——将早期仓库中的物流异常通知原型逐步重构、收敛为上述 **「AI 业务成本止损与异常值班平台」**。
+
+在业务迁移完成前，当前仓库默认代码与本地运行脚本仍对应历史物流通知闭环原型，详细架构与运行记录见：
+
+- 现有基础设施与服务拆分说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 历史原型业务流说明：[docs/BUSINESS.md](docs/BUSINESS.md)
+- 历史性能压测与复测指南：[docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- 原始设计基线：[DESIGN.md](DESIGN.md)
+
+### 本地验证现有底座
+
+需要 JDK 21、Maven、Docker Compose v2 与 Bash：
 
 ```bash
+# 后端单元测试
+mvn -B -ntp -N install
+mvn -B -ntp test
+
+# 启动本地基础栈并执行冒烟检查
 test -f infra/docker/.env || cp infra/docker/.env.example infra/docker/.env
 bash infra/tools/up.sh
 ```
 
-[up.sh](infra/tools/up.sh) packages the services, builds the images, starts Compose and waits for a successful gateway login. The [smoke test](infra/tools/smoke_closed_loop.sh) then prints the following line on success.
+## 开源致谢与许可
 
-```text
-✅ SMOKE PASS：登录+通知闭环三库落行
-```
-
-The test picks a seeded order, requests a buyer SMS and checks three databases. It allows time for Kafka processing and accepts either logistics status below because the receipt arrives asynchronously.
-
-| Record | Passing result |
-|---|---|
-| `sentinel_logistics.notification_record` | `SENT` or `DISPATCHED` for the order, node and buyer |
-| `sentinel_agent.agent_call_log` | `success` or `degraded` for the order and node |
-| `sentinel_msg.sms_record` | Status `10` for the buyer's phone number |
-
-Open the [Vue console](http://localhost:5175) or call the gateway at `http://localhost:8080`. These are the only ports published by default. If 5175 is unavailable, set `FRONTEND_PORT` in `infra/docker/.env`. If you change `MYSQL_ROOT_PASSWORD`, export the same value in the shell running the smoke test.
-
-## Try the API
-
-Run these commands in the same Bash session against the local demo. The login uses the URL-encoded username `张伟`. The example sends a notification for [seed order](services/logistics-service/src/main/resources/db/migration/V1__baseline.sql) `OMT-SEED-0008` at its `IN_TRANSIT` node.
-
-```bash
-GW=http://localhost:8080
-TOKEN=$(curl -fsS "$GW/api/auth/login" \
-  --data 'username=%E5%BC%A0%E4%BC%9F&password=Admin@123' \
-  | grep -oE '"token":"[a-f0-9]+"' | head -1 | cut -d'"' -f4)
-
-curl -fsS "$GW/api/logistics/orders?page=1&size=5" \
-  -H "Authorization: Bearer $TOKEN"
-
-curl -fsS -X POST "$GW/api/logistics/notify/send" \
-  -H "Authorization: Bearer $TOKEN" \
-  --data 'orderNo=OMT-SEED-0008&node=IN_TRANSIT&role=buyer&channel=sms'
-```
-
-The order response includes `viewer`, `role`, `scoped` and `rows`. The notification response includes the saved record under `notification`. A suppressed duplicate returns `"notification": null`. Only `ADMIN` and `OPERATOR` can trigger a notification.
-
-### Local demo accounts
-
-| Username | Password | Role |
-|---|---|---|
-| `张伟` | `Admin@123` | ADMIN |
-| `刘洋` | `Operator@123` | OPERATOR |
-| `王芳` | `Cs@123` | CUSTOMER_SERVICE |
-| `陈浩` | `Merchant@123` | MERCHANT — sees only their own orders |
-| `赵敏` | `Finance@123` | FINANCE |
-
-## Tests and local development
-
-Run the backend tests with the same Maven steps as CI.
-
-```bash
-mvn -B -ntp -N install
-mvn -B -ntp test
-```
-
-With the stack running, inspect the services or repeat the smoke test. Docker mode runs the database checks inside the containers, so the host needs no MySQL client.
-
-```bash
-docker compose -f infra/docker/compose.infra.yml ps
-SMOKE_DOCKER=1 bash infra/tools/smoke_closed_loop.sh
-```
-
-- **Debug ports.** Start with `DEV_PORTS=1 bash infra/tools/up.sh` to add the [loopback-only mappings](infra/docker/compose.dev.yml) for services, databases, Nacos, Redis, Kafka and ZooKeeper.
-- **Observability.** The [Compose file](infra/docker/compose.infra.yml) provides Prometheus and Zipkin under the optional `observability` profile. Trace export is disabled by default. Starting Zipkin alone leaves export disabled.
-- **Shutdown.** Run `bash infra/tools/down.sh` to stop the default stack and retain its data volumes.
-
-## Further reading
-
-| Guide | What to look for |
-|---|---|
-| [Business overview](docs/BUSINESS.md) | Shipment lifecycle, exception types, roles and the broader product workflow |
-| [Architecture](docs/ARCHITECTURE.md) and [design notes](DESIGN.md) | Domain boundaries and design rationale. For current routing, retries and observability, use the implementation links above. |
-| [Nacos guide](infra/nacos/README.md) | Service discovery, configuration overrides and refresh behavior |
-| [Benchmarks](docs/BENCHMARKS.md) | Historical Docker measurements on MySQL 5.7, including concurrency and agent outages |
-
-## Credits and license
-
-The message delivery engine and several domain libraries derive from [austin](https://github.com/ZhongFuCheng3y/austin). See the repository's [Apache License 2.0](LICENSE).
+底层消息发送引擎演化自 [austin](https://github.com/ZhongFuCheng3y/austin)。本项目遵循 [Apache License 2.0](LICENSE) 开源协议。
