@@ -19,7 +19,7 @@ export const status = {
 }
 export async function api(path, data, method=data?'POST':'GET') {
   const r = await fetch('/api/'+path, {
-    method, headers:{'Content-Type':'application/json','X-Sentinel-Console':'1'},
+    method, headers:{'Content-Type':'application/json','X-TokenFuse-Console':'1'},
     body:data ? JSON.stringify(data) : undefined
   })
   if (r.status===401) window.dispatchEvent(new Event('signed-out'))

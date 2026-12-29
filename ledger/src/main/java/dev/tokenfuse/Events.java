@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;

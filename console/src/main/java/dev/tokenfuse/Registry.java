@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -8,7 +8,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import java.net.URI;
 import java.util.*;
-import dev.sentinel.Access.User;
+import dev.tokenfuse.Access.User;
 
 @RestController
 @RequestMapping("/api")

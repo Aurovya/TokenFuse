@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -88,8 +88,8 @@ public class ProxyApi {
         Observation observed = new Observation(json);
         String fault = "UPSTREAM";
         try {
-            response.setHeader("X-Sentinel-Actual-Model", ticket.model());
-            response.setHeader("X-Sentinel-Fallback", Boolean.toString(ticket.fallback()));
+            response.setHeader("X-TokenFuse-Actual-Model", ticket.model());
+            response.setHeader("X-TokenFuse-Fallback", Boolean.toString(ticket.fallback()));
             body.put("model", ticket.model()).put("max_tokens", max);
             if (stream) body.putObject("stream_options").put("include_usage", true);
             HttpRequest upstream = HttpRequest.newBuilder(URI.create(ticket.endpoint() + "/v1/chat/completions"))

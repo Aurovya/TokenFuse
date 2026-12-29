@@ -11,4 +11,4 @@ docker compose up -d --build
 for port in 9080 9081; do
   curl -fsS --retry 45 --retry-connrefused --retry-delay 2 "http://127.0.0.1:$port/actuator/health"
 done
-echo "Sentinel http://127.0.0.1:8088 · credentials in .env"
+echo "TokenFuse http://127.0.0.1:8088 · credentials in .env"

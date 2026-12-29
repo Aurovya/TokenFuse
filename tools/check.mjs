@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 
 const env = process.env, api = env.CONSOLE_URL, stub = env.STUB_URL, relay = env.RELAY_URL
-const headers = { 'Content-Type': 'application/json', 'X-Sentinel-Console': '1' }
+const headers = { 'Content-Type': 'application/json', 'X-TokenFuse-Console': '1' }
 const stats = () => fetch(stub + '/stats').then(r => r.json())
 const tag = randomUUID().slice(0,8)
 const log = (...args) => console.log(tag, ...args)
@@ -50,8 +50,8 @@ async function chat(line, mode='hello', {visitor='a',stream=false,code=200,key=r
   const text = await r.text()
   assert.equal(r.status,code,mode+' '+text.slice(0,120))
   if (stream && mode==='hello') assert.match(text,/\[DONE\]/)
-  return {id:r.headers.get('x-request-id'),model:r.headers.get('x-sentinel-actual-model'),
-    fallback:r.headers.get('x-sentinel-fallback'),text}
+  return {id:r.headers.get('x-request-id'),model:r.headers.get('x-tokenfuse-actual-model'),
+    fallback:r.headers.get('x-tokenfuse-fallback'),text}
 }
 const base = await create({})
 await care('lines/'+base.id,rule,403,'PUT')
@@ -108,6 +108,8 @@ await chat(broken,'broken'); await chat(broken,'broken')
 assert.equal((await list(broken)).length,4)
 const first=await incident(broken)
 assert.equal(first.hits,4)
+assert.equal((await user('incidents?line='+broken.id+'&state=OPEN')).length,1)
+assert.equal((await user('calls?line='+broken.id+'&state=SETTLED&reason=BAD_JSON&visitor=a')).length,4)
 const action = (item,name,code) => user('incidents/'+item.id+'/'+name,{},code)
 await action(first,'ack')
 await action(first,'ack',409)
@@ -118,7 +120,9 @@ assert.equal(delivery.attempts,2)
 assert.equal((await stats()).receipts.filter(d=>d.id===delivery.id).length,1)
 log('A07 A09',first.id,delivery.batch)
 for(let i=0;i<3;i++) await chat(broken,'broken')
-assert.notEqual((await incident(broken)).id,first.id)
+const next=await incident(broken)
+assert.notEqual(next.id,first.id)
+await action(next,'ack')
 for (const [scenario,count] of [['FREE_BURST_BLOCK',15],['VIP_FALLBACK_SAVE',8],['SILENT_BROKEN_JSON',12]]) {
   const {line} = await user('drills/'+scenario+'?provider='+provider,{})
   const calls = await list({id:line})

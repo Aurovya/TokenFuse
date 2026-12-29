@@ -1,6 +1,6 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
-import dev.sentinel.Access.User;
+import dev.tokenfuse.Access.User;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;

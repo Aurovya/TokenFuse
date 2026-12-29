@@ -57,7 +57,7 @@ onMounted(async()=>{
 <template>
   <section v-if="ready && !user" class="login">
     <form @submit.prevent="signIn">
-      <strong class="brand"><i></i>Sentinel</strong>
+      <strong class="brand"><i></i>TokenFuse</strong>
       <h1>登录控制台</h1>
       <label>账号<input v-model.trim="login.name" required autocomplete="username"></label>
       <label>密码<input v-model="login.password" required type="password" autocomplete="current-password"></label>
@@ -67,7 +67,7 @@ onMounted(async()=>{
   </section>
   <template v-if="user">
     <aside>
-      <strong class="brand"><i></i>Sentinel</strong>
+      <strong class="brand"><i></i>TokenFuse</strong>
       <nav><a v-for="(name,key) in routes" :key="key" :class="{selected:name===title}" :href="'#/'+key">{{name}}</a></nav>
       <span class="account">{{user.name}} · {{user.role}} <button @click="signOut">退出</button></span>
     </aside>

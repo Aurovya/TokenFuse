@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -12,7 +12,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 
 @SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.NONE)
-@EnabledIfEnvironmentVariable(named="SENTINEL_TEST_DATABASE",matches="isolated")
+@EnabledIfEnvironmentVariable(named="TOKENFUSE_TEST_DATABASE",matches="isolated")
 @Transactional
 class RecoveryTest {
     @Autowired Registry registry;

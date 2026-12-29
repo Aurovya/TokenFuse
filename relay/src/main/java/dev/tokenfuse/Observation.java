@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import com.fasterxml.jackson.databind.*;
 import java.io.IOException;

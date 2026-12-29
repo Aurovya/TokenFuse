@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import jakarta.servlet.http.*;
 import org.springframework.beans.factory.annotation.Value;
@@ -46,7 +46,7 @@ public class Access implements WebMvcConfigurer, HandlerInterceptor {
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
         response.setHeader("Cache-Control","no-store");
         boolean read = request.getMethod().equals("GET");
-        if (!read && !"1".equals(request.getHeader("X-Sentinel-Console")))
+        if (!read && !"1".equals(request.getHeader("X-TokenFuse-Console")))
             throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         if (request.getRequestURI().equals("/api/login")) return true;
         var session = request.getSession(false);

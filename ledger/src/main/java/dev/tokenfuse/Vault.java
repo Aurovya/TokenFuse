@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;

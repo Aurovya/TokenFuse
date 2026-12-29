@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
@@ -82,7 +82,7 @@ public class Dispatch {
             UPDATE delivery SET status='SENDING',batch=?,attempts=attempts+1,available=?
             WHERE id=? AND status IN ('PENDING','SENDING') AND available<=? AND attempts=?
             """,batch,now+15_000,id,now,attempt-1)!=1) return;
-        String text = job.get("incident_id")==null ? "Sentinel 通道测试" :
+        String text = job.get("incident_id")==null ? "TokenFuse 通道测试" :
                 "L"+job.get("level_no")+" 事故 "+job.get("incident_id")+" "+job.get("reason")+" "+job.get("summary");
         boolean accepted = false;
         try {

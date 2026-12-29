@@ -1,0 +1,5 @@
+scrape_configs:
+  - job_name: tokenfuse
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["console:9080", "relay:9081"]

@@ -1,0 +1,70 @@
+name: tokenfuse-operations
+x-app: &app
+  BIND: 0.0.0.0
+  DB_URL: jdbc:mariadb://db:3306/tokenfuse_ops
+  DB_USER: tokenfuse
+  DB_PASSWORD: ${DB_PASSWORD:?}
+  MASTER_KEY: ${MASTER_KEY:?}
+services:
+  db:
+    image: mariadb:10.11
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_bin"]
+    environment:
+      MARIADB_DATABASE: tokenfuse_ops
+      MARIADB_USER: tokenfuse
+      MARIADB_PASSWORD: ${DB_PASSWORD:?}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?}
+    volumes:
+      - operations:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+  stub:
+    image: node:22-alpine
+    command: ["node", "/stub.mjs"]
+    environment:
+      STUB_BIND: 0.0.0.0
+    ports: ["127.0.0.1:8082:8082"]
+    volumes:
+      - ./tools/stub.mjs:/stub.mjs:ro
+  console:
+    build:
+      context: .
+      dockerfile: deploy/Java.Dockerfile
+      args: { MODULE: console }
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *app
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+      SALES_PASSWORD: ${SALES_PASSWORD:?}
+      CARE_PASSWORD: ${CARE_PASSWORD:?}
+      VIEW_PASSWORD: ${VIEW_PASSWORD:?}
+      UPSTREAMS: http://stub:8082
+      STUB_URL: http://stub:8082
+      RELAY_URL: http://relay:8081
+      PRIMARY_HOOK: http://stub:8082/primary
+      SECONDARY_HOOK: http://stub:8082/secondary
+      SANDBOX: "true"
+    ports: ["127.0.0.1:9080:9080"]
+  relay:
+    build:
+      context: .
+      dockerfile: deploy/Java.Dockerfile
+      args: { MODULE: relay }
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *app
+      RELAY_TIMEOUT_MS: 1800
+    ports: ["127.0.0.1:9081:9081"]
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Web.Dockerfile
+    depends_on: [console,relay,stub]
+    ports: ["127.0.0.1:8088:80"]
+volumes:
+  operations:

@@ -1,4 +1,4 @@
-package dev.sentinel;
+package dev.tokenfuse;
 
 import org.junit.jupiter.api.Test;
 import java.time.Instant;
