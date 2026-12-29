@@ -1,0 +1,53 @@
+*{box-sizing:border-box}
+:root{font:14px/1.6 Inter,"Microsoft YaHei",sans-serif;color:#152d34;background:#f2f5f6;font-variant-numeric:tabular-nums}
+body,h1,h2{margin:0}
+h1{font-size:26px}
+h2{font-size:17px}
+a{text-decoration:none;color:#087268;font-weight:600}
+a:hover{text-decoration:underline}
+small,p{color:#587079;overflow-wrap:anywhere}
+small{font-size:13px}
+button,input,select{font:inherit;border-radius:7px;border:1px solid #cdd9da;padding:7px 13px;color:inherit;background:white;max-width:100%;min-width:0}
+button{cursor:pointer;font-weight:500}
+button:hover{border-color:#087268}
+button:disabled{opacity:.52;cursor:default}
+.primary{background:#07695e;border-color:#07695e;color:white}
+.primary:hover{background:#00544a}
+aside,header,.bar,.controls,nav,.brand,.account,.check{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+aside,header,.bar{justify-content:space-between}
+aside{background:#112e36;padding:14px 4vw;color:white}
+.brand{font-size:21px;letter-spacing:-.5px}
+.brand i{width:22px;height:25px;background:#61dec6;clip-path:polygon(50% 0,100% 18%,93% 73%,50% 100%,7% 73%,0 18%,32% 30%,35% 60%,50% 71%,66% 60%,69% 35%,0 18%)}
+nav a{color:#b6c8ce;padding:8px 15px;border-radius:7px}
+nav .selected{background:#274a53;color:white}
+.account{font-size:12px}
+.account button{background:none;border-color:#4c646d}
+main{max-width:1460px;width:92%;margin:28px auto}
+header{margin-bottom:24px}
+.bar{margin:10px 0}
+article,.login form,dialog{background:white;border-radius:14px;padding:20px 24px;border:1px solid #dce5e7;margin-bottom:18px}
+.metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}
+.metrics article{padding:18px}
+.metrics b{display:block;font-size:clamp(17px,1.6vw,26px);letter-spacing:-.6px;overflow-wrap:anywhere}
+.metrics article:nth-child(2){background:#d6f4eb;color:#00544a}
+.scroll{overflow:auto}
+table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}
+th,td{padding:13px 10px;border-bottom:1px solid #e3ebeb}
+th{font-weight:500;background:#f6f9f9;color:#48646c;font-size:13px}
+td button{margin-left:8px;padding:4px 9px}
+.controls,.row{margin:14px 0}
+.incident,.row{border-top:1px solid #e3ebeb;padding-top:10px}
+.incident b{color:#086b5e}
+.login{display:grid;min-height:100dvh;place-items:center;background:linear-gradient(125deg,#112e36 0 45%,#e5f2ee 45%)}
+.login form{width:min(420px,94vw);padding:38px;box-shadow:0 15px 80px #0b333535}
+.login h1{margin:24px 0}
+.login button{width:100%;margin-top:16px}
+dialog{color:inherit;margin:auto;width:min(580px,94vw);max-height:90dvh}
+dialog::backdrop{background:#0c263473}
+label:not(.check){display:grid;gap:5px;margin:12px 0}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:0 12px;margin:10px 0}
+.fields label{min-width:0}
+code,[role=alert]{display:block;overflow-wrap:anywhere;padding:12px;background:#e1f5ee;margin:16px 0}
+[role=alert]{background:#ffefe6;color:#9b3519}
+@media(max-width:1050px){.metrics{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:720px){nav{order:3;width:100%;gap:4px}nav a{padding:6px 9px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.metrics article,article{padding:12px;margin-bottom:8px}.fields{grid-template-columns:1fr}main{margin:14px auto}.account{gap:4px}.controls>*{max-width:100%}}
